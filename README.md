@@ -70,6 +70,17 @@ Deployments API(environment)로 환경을 찾지 않는 이유가 있습니다. 
    ./install.sh
    ```
 
+## 봇 이름 바꾸기
+
+메시지에 보이는 봇 이름은 Slack 앱 설정에서 정합니다. `notify.sh`는 게시할 때 `username`을 넘기지 않으므로 코드나 `config.sh`를 고칠 필요가 없습니다.
+
+1. [api.slack.com/apps](https://api.slack.com/apps)에서 앱을 엽니다.
+2. `App Home` → `Your App's Presence in Slack`에서 `Edit`를 눌러 `Display Name (Bot Name)`을 바꿉니다. 한글도 됩니다(예: `홈닷 프론트 배포봇`). `Default username`은 영문 소문자, 숫자, `-`, `_`, `.`만 받으므로 그대로 둬도 됩니다.
+3. 채널에 보이는 앱 이름까지 바꾸려면 `Basic Information` → `Display Information`의 `App name`을 고칩니다.
+4. 바로 반영되지 않으면 `Install App`에서 다시 설치합니다. 토큰은 바뀌지 않으므로 키체인 값은 그대로 둡니다.
+
+이미 올라간 메시지도 Slack이 현재 이름으로 보여 주므로 따로 손볼 것은 없습니다. `slack-app-manifest.yml`의 이름은 새 앱을 만들 때만 쓰이는 예시입니다.
+
 ## 동작 메모
 
 - **기준선**: 저장소를 처음 볼 때 이미 있는 실행을 모두 본 것으로 남깁니다(`state/<owner>__<repo>/.baseline`). 지난 배포가 알림으로 올라가거나 지난 성공에 Release가 만들어지지 않게 하려는 것입니다.
