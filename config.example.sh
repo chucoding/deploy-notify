@@ -1,0 +1,46 @@
+# shellcheck shell=bash disable=SC2034
+# deploy-notify 설정 예시. config.sh 로 복사해 값을 채움 (config.sh 는 git 에서 제외)
+#   cp config.example.sh config.sh
+
+# 알릴 저장소 (owner/repo). gh 로그인 계정이 Actions 실행과 잡 로그를 읽을 수 있어야 함
+REPOS=(
+  your-org/web-app
+  your-org/admin-app
+)
+
+# 메시지를 올릴 Slack 채널 id (채널 정보 맨 아래의 C 로 시작하는 값). 봇을 채널에 초대해 둬야 함
+SLACK_CHANNEL="C0123456789"
+
+# 봇 토큰(xoxb-)을 넣어 둔 macOS 키체인 항목 이름 (계정은 $USER)
+# 환경변수 SLACK_TOKEN 이 있으면 키체인 대신 그 값을 씀
+KEYCHAIN_SERVICE="deploy-notify-slack"
+
+# 배포 워크플로 파일 이름과, 태그를 만드는 잡 이름
+WORKFLOW_FILE="tag.yml"
+TAG_JOB_NAME="tag"
+
+# 배포 환경 순서. 성공 메시지에 다음 환경의 배포 버튼을 붙임 (qa 성공이면 stg 배포 버튼)
+ENVIRONMENTS=(qa stg prd)
+# 이 환경이 성공하면 GitHub Release 를 만들고 메시지 스레드에 요약을 닮. 비우면 Release 를 만들지 않음
+RELEASE_ENV="prd"
+# 실패, 취소 때 태그 삭제 안내를 붙일 환경
+# 다음 환경 배포가 이 환경의 태그가 있는지로 사전 확인을 하는 워크플로에서 씀. 비우면 안내 없음
+TAG_WARN_ENVS=(stg)
+
+# 잡 로그에서 읽는 줄. 워크플로가 이 형식으로 찍어야 함 (README 의 「워크플로 계약」)
+#   첫 잡:   "<LOG_ENV_KEY>: <환경>", "<LOG_SOURCE_KEY>: <브랜치>"
+#   태그 잡: "<LOG_TAG_PREFIX> <태그> (<커밋 sha>)"
+LOG_ENV_KEY="RAW_ENV"
+LOG_SOURCE_KEY="RAW_SOURCE"
+LOG_TAG_PREFIX="생성:"
+# 태그는 "<환경>-<접미>" 형식. 접미의 정규식(ERE). 직전 태그를 찾을 때 이 형식의 태그만 봄
+TAG_SUFFIX_PATTERN="[0-9]{8}-[0-9]{2,}"
+
+# 릴리즈 요약에서 PR 제목의 이슈 키(ABC-123)를 링크할 주소. 비우면 링크하지 않음
+# 예: https://your-domain.atlassian.net/browse
+ISSUE_BROWSE_URL=""
+
+# 처음 본 실행이 이 시간(분)보다 전에 끝났으면 알리지 않음. 맥이 꺼져 있던 동안 끝난 배포가 한꺼번에 올라오지 않게 함
+STALE_MINUTES="${STALE_MINUTES:-15}"
+# 실행 목록을 저장소마다 최근 몇 개까지 볼지
+RUNS_PER_REPO="${RUNS_PER_REPO:-10}"

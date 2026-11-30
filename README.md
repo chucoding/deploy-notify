@@ -1,0 +1,90 @@
+# deploy-notify
+
+GitHub Actions 배포 워크플로의 실행을 읽어 Slack 채널에 알리는 맥용 폴러입니다.
+
+앱 저장소에 알림 잡을 넣으면 배포할 때마다 Actions 시간이 듭니다. 이 폴러는 맥에서 1분마다 GitHub API를 읽어 알리므로 앱 저장소의 CI를 쓰지 않습니다.
+
+## 알림 형태
+
+- 배포 한 건당 메시지는 하나입니다. 실행이 시작되면 `🟡 배포중` 메시지를 올리고, 끝나면 같은 메시지를 결과로 고칩니다.
+
+  | 결과 | 메시지 |
+  |------|------|
+  | 성공 | `🟢 배포 완료 (N분)`. 배포자, 태그, 소스, 직전 태그 대비 PR 건수, 다음 환경 배포 버튼 |
+  | 실패 | `🔴 배포 실패`. 실패한 단계 이름, 다시 배포 버튼 |
+  | 취소 | `⚪ 배포 취소`. 다시 배포 버튼 |
+
+- 배포자는 GitHub 프로필 이름으로 보여 줍니다. Slack 계정과 매핑하지 않습니다.
+- `RELEASE_ENV`(기본 `prd`) 환경의 배포가 성공하면 직전 성공 태그부터 GitHub Release를 만들고, 메시지 스레드에 기능, 수정, 기타로 나눈 릴리즈 요약을 답니다.
+- `TAG_WARN_ENVS`(기본 `stg`) 환경의 배포가 실패하거나 취소되면, 남은 태그를 지우는 명령을 함께 보여 줍니다. 다음 환경 배포가 앞 환경 태그로 사전 확인을 하는 워크플로에서 쓰는 안내입니다.
+
+## 워크플로 계약
+
+실행 API에는 배포 환경, 소스 브랜치, 만든 태그가 없어서 잡 로그에서 읽습니다. 배포 워크플로가 아래 줄을 로그에 찍어야 합니다. 키 이름과 태그 형식은 `config.sh`에서 바꿀 수 있습니다.
+
+| 어디서 | 로그 줄 | 설정 |
+|------|------|------|
+| 실행에서 가장 먼저 시작한 잡 | `RAW_ENV: <환경>` | `LOG_ENV_KEY` |
+| 실행에서 가장 먼저 시작한 잡 | `RAW_SOURCE: <브랜치>` | `LOG_SOURCE_KEY` |
+| 태그를 만드는 잡(`tag`) | `생성: <환경>-<접미> (<커밋 sha>)` | `TAG_JOB_NAME`, `LOG_TAG_PREFIX`, `TAG_SUFFIX_PATTERN` |
+
+- 첫 두 줄은 잡의 `env:`에 `RAW_ENV`, `RAW_SOURCE`를 두면 Actions가 스텝 시작 때 찍는 환경변수 덤프로 충족됩니다.
+- 태그 접미는 기본 `YYYYMMDD-NN` 형식(`prd-20260101-01`)입니다.
+- 환경을 읽지 못한 실행은 알리지 않고 넘어갑니다.
+
+Deployments API(environment)로 환경을 찾지 않는 이유가 있습니다. 배포 잡이 시작돼야 기록이 생겨서, 그 앞 잡(권한 확인, 앞 환경 태그 확인)에서 실패한 실행은 환경을 알 수 없기 때문입니다.
+
+## 준비물
+
+- macOS (`launchd`, 키체인, BSD `stat`과 `tail -r`을 씀)
+- `gh` 로그인. 대상 저장소의 Actions 실행과 잡 로그를 읽을 수 있어야 하고, Release를 만들려면 쓰기 권한도 필요합니다.
+- `jq`, `curl`
+- Slack 봇 토큰(`xoxb-`). 스코프는 `chat:write`
+
+## 설치
+
+1. Slack 앱을 만듭니다. [api.slack.com/apps](https://api.slack.com/apps)에서 `Create New App` → `From a manifest`를 고르고 `slack-app-manifest.yml`을 붙여 넣습니다. 워크스페이스에 설치한 뒤 `Bot User OAuth Token`을 복사하고, 알릴 채널에 봇을 초대합니다.
+2. 봇 토큰을 키체인에 넣습니다. `-w` 뒤에 값을 쓰지 않으면 입력을 묻습니다. 숨김 입력을 받지 못하는 셸(에디터나 에이전트의 명령 실행 창)에서는 빈 값이 저장되므로 일반 터미널에서 실행하세요.
+
+   ```bash
+   security add-generic-password -a "$USER" -s deploy-notify-slack -w
+   ```
+
+3. 설정을 만듭니다.
+
+   ```bash
+   cp config.example.sh config.sh
+   # REPOS, SLACK_CHANNEL 을 채우고 나머지는 워크플로에 맞게 고침
+   ```
+
+4. 게시 없이 확인합니다. payload가 `logs/deploy-notify.log`에 남습니다.
+
+   ```bash
+   # 지난 실행까지 다시 보기
+   DRY_RUN=1 DN_SKIP_BASELINE=1 STALE_MINUTES=100000 ./poll.sh
+   ```
+
+5. launchd에 등록합니다. 1분마다 돌고, 해제는 `./install.sh uninstall`입니다.
+
+   ```bash
+   ./install.sh
+   ```
+
+## 동작 메모
+
+- **기준선**: 저장소를 처음 볼 때 이미 있는 실행을 모두 본 것으로 남깁니다(`state/<owner>__<repo>/.baseline`). 지난 배포가 알림으로 올라가거나 지난 성공에 Release가 만들어지지 않게 하려는 것입니다.
+- **늦게 본 실행**: 처음 본 실행이 `STALE_MINUTES`(기본 15분)보다 전에 끝났으면 알리지 않습니다. 맥이 꺼져 있던 동안 끝난 배포가 한꺼번에 올라오지 않게 하려는 것입니다.
+- **상태**: 실행마다(재실행이면 시도마다) `state/` 아래 JSON 하나에 메시지 ts와 진행 단계를 남겨, 폴링이 겹치거나 중간에 끊겨도 메시지를 두 번 올리지 않습니다. 30일 지난 상태 파일은 지웁니다.
+- **토큰**: Slack 토큰은 키체인에서 읽고 `curl` 인자가 아닌 표준 입력으로 넘깁니다. 환경변수 `SLACK_TOKEN`이 있으면 그 값을 씁니다.
+- **메시지 함수**: `notify.sh`는 실행 위치와 무관하게 짜 두었습니다. 나중에 앱 저장소의 Actions로 옮기더라도 같은 함수를 부르면 됩니다.
+
+## 파일
+
+| 경로 | 내용 |
+|------|------|
+| `poll.sh` | 폴러. 실행 목록을 읽고 실행마다 알림 단계를 진행 |
+| `notify.sh` | Slack 메시지 만들기와 보내기, Release 생성 |
+| `config.example.sh` | 설정 예시. `config.sh`로 복사해 씀 |
+| `install.sh` | launchd 등록과 해제 |
+| `slack-app-manifest.yml` | Slack 앱 manifest |
+| `logs/deploy-notify.log` | 폴러 기록 |

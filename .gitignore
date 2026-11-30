@@ -1,0 +1,7 @@
+# 내 환경 설정과 실행 데이터. 코드만 추적
+/config.sh
+/state/
+/state-dryrun/
+/logs/
+/.lock*
+.DS_Store

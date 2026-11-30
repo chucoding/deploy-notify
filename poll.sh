@@ -1,0 +1,252 @@
+#!/bin/bash
+# GitHub Actions 배포 워크플로 실행을 읽어 Slack 메시지 하나로 알리는 폴러
+# 앱 저장소의 Actions 시간을 쓰지 않으려고 맥에서 돎. launchd 가 1분마다 실행 (install.sh)
+# 실행 하나마다 "배포중" 메시지를 올리고, 끝나면 같은 메시지를 결과로 고침. Release 환경 성공이면 GitHub Release 와 스레드 요약
+# 수동 실행: ./poll.sh   (DRY_RUN=1 이면 Slack 과 Release 를 건드리지 않고 로그에 payload 만 남김)
+#
+# 실행 하나의 환경, 소스, 태그는 실행 API 에 없어 잡 로그에서 읽음 (형식은 config.sh 의 LOG_* 값)
+#   첫 잡 env 덤프의 "RAW_ENV: <환경>", "RAW_SOURCE: <브랜치>", 태그 잡이 태그를 만들면 "생성: <태그> (<sha>)"
+# Deployments 기록(environment, log_url)으로 찾지 않는 이유: 배포 잡이 시작돼야 생겨서
+#   태그 잡(권한 확인, 앞 환경 태그 확인)에서 실패한 실행은 환경을 알 수 없음
+set -uo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ ! -f "$ROOT/config.sh" ]; then
+  echo "config.sh 가 없습니다. cp config.example.sh config.sh 로 만들고 값을 채우세요" >&2
+  exit 1
+fi
+source "$ROOT/config.sh"
+source "$ROOT/notify.sh"
+
+# launchd 는 로그인 셸 PATH 를 받지 않음
+export PATH="/opt/homebrew/bin:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+# config.sh 에서 빠진 값의 기본값. 빈 배열도 선언해 둬야 bash 3.2 의 set -u 에서 길이를 셀 수 있음
+for v in REPOS ENVIRONMENTS TAG_WARN_ENVS; do
+  eval "[ -n \"\${$v+x}\" ] || $v=()"
+done
+[ "${#REPOS[@]}" -gt 0 ] && [ -n "${SLACK_CHANNEL:-}" ] || { echo "config.sh 에 REPOS 와 SLACK_CHANNEL 을 채우세요" >&2; exit 1; }
+[ "${#ENVIRONMENTS[@]}" -gt 0 ] || ENVIRONMENTS=(qa stg prd)
+KEYCHAIN_SERVICE="${KEYCHAIN_SERVICE:-deploy-notify-slack}"
+WORKFLOW_FILE="${WORKFLOW_FILE:-tag.yml}"
+TAG_JOB_NAME="${TAG_JOB_NAME:-tag}"
+RELEASE_ENV="${RELEASE_ENV-prd}"
+LOG_ENV_KEY="${LOG_ENV_KEY:-RAW_ENV}"
+LOG_SOURCE_KEY="${LOG_SOURCE_KEY:-RAW_SOURCE}"
+LOG_TAG_PREFIX="${LOG_TAG_PREFIX:-생성:}"
+DEFAULT_TAG_SUFFIX='[0-9]{8}-[0-9]{2,}'
+TAG_SUFFIX_PATTERN="${TAG_SUFFIX_PATTERN:-$DEFAULT_TAG_SUFFIX}"
+ISSUE_BROWSE_URL="${ISSUE_BROWSE_URL:-}"
+DRY_RUN="${DRY_RUN:-0}"
+STALE_MINUTES="${STALE_MINUTES:-15}"
+RUNS_PER_REPO="${RUNS_PER_REPO:-10}"
+LOG_DIR="$ROOT/logs"
+STATE_ROOT="$ROOT/state"
+# 드라이런 상태가 실제 폴링의 "이미 알림" 판정에 섞이지 않게 분리
+[ "$DRY_RUN" = "1" ] && STATE_ROOT="$ROOT/state-dryrun"
+mkdir -p "$STATE_ROOT" "$LOG_DIR"
+
+log() {
+  printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG_DIR/deploy-notify.log"
+  printf '[%s] %s\n' "$(date '+%H:%M:%S')" "$*" >&2
+}
+
+# 잠금 폴더를 차지하면 0, 살아 있는 다른 프로세스가 쥐고 있으면 1. 주인이 죽은 잠금은 치우고 차지함
+# 폴더를 만든 직후 pid 를 쓰기 전에는 pid 가 비어 있으므로 잠깐은 쥐고 있는 것으로 봄
+# 다만 그 사이에 주인이 죽으면 pid 가 영영 비므로, 만든 지 30초가 지나도 비어 있으면 죽은 잠금으로 봄
+claim_dir() { # <폴더>
+  local pid
+  if ! mkdir "$1" 2>/dev/null; then
+    pid="$(cat "$1/pid" 2>/dev/null)"
+    if [ -n "$pid" ]; then
+      kill -0 "$pid" 2>/dev/null && return 1
+    elif [ $(( $(date +%s) - $(stat -f %m "$1" 2>/dev/null || date +%s) )) -lt 30 ]; then
+      return 1
+    fi
+    rm -rf "$1"
+    mkdir "$1" 2>/dev/null || return 1
+  fi
+  echo $$ > "$1/pid"
+}
+
+# 1분 주기라 앞 폴링이 길어지면 겹칠 수 있음. 겹치면 같은 실행에 메시지가 두 번 올라가므로 하나만 돎
+LOCK="$ROOT/.lock"
+claim_dir "$LOCK" || exit 0
+trap 'rm -rf "$LOCK"' EXIT
+
+if [ "$DRY_RUN" = "1" ]; then
+  SLACK_TOKEN="dry-run"
+elif [ -z "${SLACK_TOKEN:-}" ]; then
+  # 항목은 있는데 값이 빈 경우(숨김 입력을 못 받는 셸에서 등록)도 없는 것으로 봄
+  SLACK_TOKEN="$(security find-generic-password -a "$USER" -s "$KEYCHAIN_SERVICE" -w 2>/dev/null)"
+  if [ -z "$SLACK_TOKEN" ]; then
+    log "Slack 토큰을 키체인($KEYCHAIN_SERVICE)에서 찾지 못해 이번 폴링 생략"
+    exit 0
+  fi
+fi
+
+# 정규식 특수문자를 글자 그대로 맞추게 이스케이프 (sed -E 용)
+re_escape() { printf '%s' "$1" | sed -E 's/[][\\.^$*+?(){}|/]/\\&/g'; }
+
+iso_epoch() { jq -rn --arg t "$1" '$t | fromdateiso8601'; }
+
+# 상태 파일 읽기와 쓰기. 실행 하나(재실행이면 시도 하나)마다 JSON 하나
+st_get() { jq -r --arg k "$2" '.[$k] // ""' "$1" 2>/dev/null; }
+st_set() { # <파일> <키> <값>
+  local tmp
+  tmp=$(mktemp)
+  { [ -f "$1" ] && cat "$1" || echo '{}'; } | jq --arg k "$2" --arg v "$3" '.[$k] = $v' > "$tmp" && mv "$tmp" "$1"
+}
+
+job_log() { # <job id>
+  gh api --allow-escape-sequences "repos/$REPO/actions/jobs/$1/logs" 2>/dev/null | sed -E 's/\x1b\[[0-9;]*m//g'
+}
+
+# 첫 잡 로그에서 환경과 소스를 읽어 상태에 고정. 잡이 아직 안 끝났으면 다음 폴링에 다시 봄
+resolve_meta() { # <상태 파일> <jobs JSON>
+  local f="$1" jobs="$2" first status jid text env src
+  first=$(jq -c '[.jobs[] | select(.started_at != null)] | sort_by(.started_at) | .[0] // empty' <<< "$jobs")
+  [ -n "$first" ] || return 1
+  status=$(jq -r '.status' <<< "$first")
+  [ "$status" = completed ] || return 1
+  jid=$(jq -r '.id' <<< "$first")
+  text=$(job_log "$jid")
+  env=$(printf '%s\n' "$text" | sed -nE "s/^[^ ]+ +$(re_escape "$LOG_ENV_KEY"): *([A-Za-z0-9_-]+) *\$/\\1/p" | head -1)
+  src=$(printf '%s\n' "$text" | sed -nE "s/^[^ ]+ +$(re_escape "$LOG_SOURCE_KEY"): *([^ ]*) *\$/\\1/p" | head -1)
+  in_list "$env" "${ENVIRONMENTS[@]}" || return 1
+  st_set "$f" env "$env"
+  st_set "$f" source "${src:-main}"
+}
+
+# 태그 잡 로그의 "<LOG_TAG_PREFIX> <태그> (<sha>)" 를 읽어 상태에 고정. 성공한 태그 잡이 없으면 다음 폴링에 다시 봄
+resolve_tag() { # <상태 파일> <jobs JSON>
+  local f="$1" jobs="$2" jid line
+  jid=$(jq -r --arg name "$TAG_JOB_NAME" '[.jobs[] | select(.name == $name and .status == "completed" and .conclusion == "success")][0].id // empty' <<< "$jobs")
+  [ -n "$jid" ] || return 1
+  line=$(job_log "$jid" \
+    | sed -nE "s/^[^ ]+ $(re_escape "$LOG_TAG_PREFIX") ([A-Za-z0-9_-]+-$TAG_SUFFIX_PATTERN) \\(([0-9a-f]{7,})\\).*\$/\\1 \\2/p" | head -1)
+  [ -n "$line" ] || return 1
+  st_set "$f" tag "${line% *}"
+  st_set "$f" sha "${line#* }"
+}
+
+# 실패한 첫 스텝 이름. 스텝이 없는 실패(잡 타임아웃 등)는 잡 이름
+failed_step() { # <jobs JSON>
+  jq -r '[.jobs[] | select(.conclusion == "failure")
+          | ([(.steps // [])[] | select(.conclusion == "failure") | .name][0] // .name)][0] // ""' <<< "$1"
+}
+
+load_vars() { # <상태 파일>
+  ENV_NAME=$(st_get "$1" env)
+  SOURCE=$(st_get "$1" source)
+  TAG=$(st_get "$1" tag)
+  SHA=$(st_get "$1" sha)
+}
+
+handle_run() { # <id> <attempt> <status> <conclusion> <actor> <started_at> <updated_at>
+  local id="$1" attempt="$2" status="$3" conclusion="$4" started="$6" updated="$7"
+  local f="$STATE_DIR/$id-$attempt.json" jobs ts result minutes step release_url now
+  RUN_ID="$id"; ACTOR="$5"
+  [ "$(st_get "$f" "done")" = 1 ] && return 0
+  now=$(date +%s)
+
+  if [ ! -f "$f" ]; then
+    if [ "$status" = completed ] && [ $(( now - $(iso_epoch "$updated") )) -gt $(( STALE_MINUTES * 60 )) ]; then
+      st_set "$f" "done" 1; st_set "$f" skipped stale
+      log "$REPO_NAME 실행 $id-$attempt 은 $updated 에 끝나 알리지 않음"
+      return 0
+    fi
+    echo '{}' > "$f"
+  fi
+
+  jobs=$(gh api "repos/$REPO/actions/runs/$id/attempts/$attempt/jobs?per_page=50" 2>/dev/null) || return 0
+
+  if [ -z "$(st_get "$f" env)" ] && ! resolve_meta "$f" "$jobs"; then
+    if [ "$status" = completed ]; then
+      st_set "$f" "done" 1; st_set "$f" skipped no-env
+      log "$REPO_NAME 실행 $id-$attempt 환경을 로그에서 찾지 못해 알리지 않음"
+    fi
+    return 0
+  fi
+  [ -n "$(st_get "$f" tag)" ] || resolve_tag "$f" "$jobs" || true
+  load_vars "$f"
+
+  ts=$(st_get "$f" ts)
+  if [ -z "$ts" ] && [ "$status" != completed ]; then
+    ts=$(post_start "$(TZ=Asia/Seoul date -r "$(iso_epoch "$started")" +%H:%M)") || return 0
+    st_set "$f" ts "$ts"
+    log "$REPO_NAME $ENV_NAME 배포중 게시 ($id-$attempt, ts $ts)"
+    return 0
+  fi
+  [ "$status" = completed ] || return 0
+
+  case "$conclusion" in
+    success|cancelled) result="$conclusion" ;;
+    *) result=failure ;;
+  esac
+  minutes=$(( ( $(iso_epoch "$updated") - $(iso_epoch "$started") + 59 ) / 60 ))
+  step=""
+  [ "$result" = failure ] && step=$(failed_step "$jobs")
+
+  release_url=$(st_get "$f" release_url)
+  if [ "$result" = success ] && [ -n "$RELEASE_ENV" ] && [ "$ENV_NAME" = "$RELEASE_ENV" ] && [ -n "$TAG" ] && [ -z "$release_url" ]; then
+    if release_url=$(create_release); then
+      st_set "$f" release_url "$release_url"
+      log "$REPO_NAME Release: $release_url"
+    else
+      log "$REPO_NAME $TAG Release 생성 실패. 결과 메시지는 Release 없이 고침"
+      release_url=""
+    fi
+  fi
+
+  if [ -z "$(st_get "$f" finished)" ]; then
+    ts=$(post_finish "$ts" "$result" "$minutes" "$step" "$release_url") || return 0
+    st_set "$f" ts "$ts"
+    st_set "$f" finished 1
+    log "$REPO_NAME $ENV_NAME 결과 게시 ($result, $id-$attempt)"
+  fi
+
+  if [ -n "$release_url" ] && [ -z "$(st_get "$f" thread)" ]; then
+    if post_release_thread "$ts" "$release_url"; then
+      st_set "$f" thread 1
+    else
+      log "$REPO_NAME $TAG 릴리즈 요약 스레드 게시 실패. 다음 폴링에 다시 시도"
+      return 0
+    fi
+  fi
+  st_set "$f" "done" 1
+}
+
+for r in "${REPOS[@]}"; do
+  REPO="$r"
+  REPO_NAME="${REPO#*/}"
+  # 소유자가 달라도 저장소 이름이 겹치지 않게 owner__repo 로 나눔
+  STATE_DIR="$STATE_ROOT/${REPO//\//__}"
+  mkdir -p "$STATE_DIR"
+  runs=$(gh api "repos/$REPO/actions/workflows/$WORKFLOW_FILE/runs?per_page=$RUNS_PER_REPO" \
+    --jq '.workflow_runs[] | [.id, .run_attempt, .status, (.conclusion // ""), .triggering_actor.login, .run_started_at, .updated_at] | @tsv' 2>/dev/null) \
+    || { log "$REPO 실행 목록 조회 실패"; continue; }
+
+  # 이 저장소를 처음 볼 때는 지금 있는 실행을 모두 본 것으로 남김. 지난 배포가 알림으로 올라가거나
+  # 지난 Release 환경 성공에 Release 가 만들어지지 않게 하려는 기준선
+  # 드라이런 검증에서 지난 실행을 다시 보려면 DN_SKIP_BASELINE=1
+  if [ ! -f "$STATE_DIR/.baseline" ] && [ "${DN_SKIP_BASELINE:-0}" != "1" ]; then
+    while IFS=$'\t' read -r id attempt _; do
+      [ -n "$id" ] || continue
+      echo '{"done":"1","skipped":"baseline"}' > "$STATE_DIR/$id-$attempt.json"
+    done <<< "$runs"
+    date +%s > "$STATE_DIR/.baseline"
+    log "$REPO 기준선 기록. 지금 이후의 실행부터 알림"
+    continue
+  fi
+
+  # 오래된 실행부터 처리해 같은 환경 배포가 순서대로 올라가게 함
+  while IFS=$'\t' read -r id attempt status conclusion actor started updated; do
+    [ -n "$id" ] || continue
+    handle_run "$id" "$attempt" "$status" "$conclusion" "$actor" "$started" "$updated"
+  done < <(printf '%s\n' "$runs" | tail -r)
+done
+
+# 30일 지난 상태 파일 정리
+find "$STATE_ROOT" -name '*.json' -mtime +30 -delete 2>/dev/null
+exit 0
