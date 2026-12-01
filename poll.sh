@@ -4,8 +4,8 @@
 # 실행 하나마다 "배포중" 메시지를 올리고, 끝나면 같은 메시지를 결과로 고침. Release 환경 성공이면 GitHub Release 와 스레드 요약
 # 수동 실행: ./poll.sh   (DRY_RUN=1 이면 Slack 과 Release 를 건드리지 않고 로그에 payload 만 남김)
 #
-# 실행 하나의 환경, 소스, 태그는 실행 API 에 없어 잡 로그에서 읽음 (형식은 config.sh 의 LOG_* 값)
-#   첫 잡 env 덤프의 "RAW_ENV: <환경>", "RAW_SOURCE: <브랜치>", 태그 잡이 태그를 만들면 "생성: <태그> (<sha>)"
+# 실행 하나의 환경과 태그는 실행 API 에 없어 잡 로그에서 읽음 (형식은 config.sh 의 LOG_* 값)
+#   첫 잡 env 덤프의 "RAW_ENV: <환경>", 태그 잡이 태그를 만들면 "생성: <태그> (<sha>)"
 # Deployments 기록(environment, log_url)으로 찾지 않는 이유: 배포 잡이 시작돼야 생겨서
 #   태그 잡(권한 확인, 앞 환경 태그 확인)에서 실패한 실행은 환경을 알 수 없음
 set -uo pipefail
@@ -32,7 +32,7 @@ WORKFLOW_FILE="${WORKFLOW_FILE:-tag.yml}"
 TAG_JOB_NAME="${TAG_JOB_NAME:-tag}"
 RELEASE_ENV="${RELEASE_ENV-prd}"
 LOG_ENV_KEY="${LOG_ENV_KEY:-RAW_ENV}"
-LOG_SOURCE_KEY="${LOG_SOURCE_KEY:-RAW_SOURCE}"
+GITHUB_EMOJI="${GITHUB_EMOJI-:github:}"
 LOG_TAG_PREFIX="${LOG_TAG_PREFIX:-생성:}"
 DEFAULT_TAG_SUFFIX='[0-9]{8}-[0-9]{2,}'
 TAG_SUFFIX_PATTERN="${TAG_SUFFIX_PATTERN:-$DEFAULT_TAG_SUFFIX}"
@@ -102,9 +102,9 @@ job_log() { # <job id>
   gh api --allow-escape-sequences "repos/$REPO/actions/jobs/$1/logs" 2>/dev/null | sed -E 's/\x1b\[[0-9;]*m//g'
 }
 
-# 첫 잡 로그에서 환경과 소스를 읽어 상태에 고정. 잡이 아직 안 끝났으면 다음 폴링에 다시 봄
+# 첫 잡 로그에서 환경을 읽어 상태에 고정. 잡이 아직 안 끝났으면 다음 폴링에 다시 봄
 resolve_meta() { # <상태 파일> <jobs JSON>
-  local f="$1" jobs="$2" first status jid text env src
+  local f="$1" jobs="$2" first status jid text env
   first=$(jq -c '[.jobs[] | select(.started_at != null)] | sort_by(.started_at) | .[0] // empty' <<< "$jobs")
   [ -n "$first" ] || return 1
   status=$(jq -r '.status' <<< "$first")
@@ -112,10 +112,8 @@ resolve_meta() { # <상태 파일> <jobs JSON>
   jid=$(jq -r '.id' <<< "$first")
   text=$(job_log "$jid")
   env=$(printf '%s\n' "$text" | sed -nE "s/^[^ ]+ +$(re_escape "$LOG_ENV_KEY"): *([A-Za-z0-9_-]+) *\$/\\1/p" | head -1)
-  src=$(printf '%s\n' "$text" | sed -nE "s/^[^ ]+ +$(re_escape "$LOG_SOURCE_KEY"): *([^ ]*) *\$/\\1/p" | head -1)
   in_list "$env" "${ENVIRONMENTS[@]}" || return 1
   st_set "$f" env "$env"
-  st_set "$f" source "${src:-main}"
 }
 
 # 태그 잡 로그의 "<LOG_TAG_PREFIX> <태그> (<sha>)" 를 읽어 상태에 고정. 성공한 태그 잡이 없으면 다음 폴링에 다시 봄
@@ -138,7 +136,6 @@ failed_step() { # <jobs JSON>
 
 load_vars() { # <상태 파일>
   ENV_NAME=$(st_get "$1" env)
-  SOURCE=$(st_get "$1" source)
   TAG=$(st_get "$1" tag)
   SHA=$(st_get "$1" sha)
 }

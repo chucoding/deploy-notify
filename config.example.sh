@@ -28,13 +28,16 @@ RELEASE_ENV="prd"
 TAG_WARN_ENVS=(stg)
 
 # 잡 로그에서 읽는 줄. 워크플로가 이 형식으로 찍어야 함 (README 의 「워크플로 계약」)
-#   첫 잡:   "<LOG_ENV_KEY>: <환경>", "<LOG_SOURCE_KEY>: <브랜치>"
+#   첫 잡:   "<LOG_ENV_KEY>: <환경>"
 #   태그 잡: "<LOG_TAG_PREFIX> <태그> (<커밋 sha>)"
 LOG_ENV_KEY="RAW_ENV"
-LOG_SOURCE_KEY="RAW_SOURCE"
 LOG_TAG_PREFIX="생성:"
 # 태그는 "<환경>-<접미>" 형식. 접미의 정규식(ERE). 직전 태그를 찾을 때 이 형식의 태그만 봄
 TAG_SUFFIX_PATTERN="[0-9]{8}-[0-9]{2,}"
+
+# 배포하러 가기 버튼 앞에 붙일 Slack 이모지. 기본 이모지에 GitHub 가 없어 워크스페이스에 커스텀 이모지로 등록해 둬야 함
+# 등록하지 않았으면 비워 둠(비우면 아이콘 없이 문구만 보임)
+GITHUB_EMOJI=":github:"
 
 # 릴리즈 요약에서 PR 제목의 이슈 키(ABC-123)를 링크할 주소. 비우면 링크하지 않음
 # 예: https://your-domain.atlassian.net/browse

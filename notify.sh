@@ -3,7 +3,7 @@
 # 실행 위치와 무관하게 짜 둠: 나중에 앱 저장소 Actions 로 옮길 때 같은 함수를 부르면 됨
 #
 # 호출 전에 정해 두는 값
-#   REPO(owner/repo) REPO_NAME RUN_ID ENV_NAME TAG(없으면 빈 값) SHA SOURCE ACTOR SLACK_TOKEN DRY_RUN log()
+#   REPO(owner/repo) REPO_NAME RUN_ID ENV_NAME TAG(없으면 빈 값) SHA ACTOR SLACK_TOKEN DRY_RUN log()
 #   config.sh 의 SLACK_CHANNEL WORKFLOW_FILE ENVIRONMENTS RELEASE_ENV TAG_WARN_ENVS TAG_SUFFIX_PATTERN ISSUE_BROWSE_URL
 
 COLOR_RUNNING="#ECB22E"
@@ -109,8 +109,9 @@ field() { # <제목> <값(이스케이프 전)>
   jq -nc --arg k "$1" --arg v "$(mesc "$2")" '{type: "mrkdwn", text: ("*" + $k + "*\n" + $v)}'
 }
 
-source_label() {
-  if [ -n "$SHA" ]; then printf '%s @ %s' "${SOURCE:-main}" "${SHA:0:7}"; else printf '%s' "${SOURCE:-main}"; fi
+# 배포 페이지 링크 버튼. 실행이 아니라 이동이므로 primary 없이 아웃라인으로 두고 GitHub 아이콘을 붙임
+deploy_button() { # <문구>
+  button "${GITHUB_EMOJI:+$GITHUB_EMOJI }$1" "$(deploy_url)"
 }
 
 # Slack Web API 호출. 토큰은 curl 인자(argv)에 남기지 않도록 설정(stdin)으로 넘김
@@ -160,7 +161,7 @@ post_start() { # <시작 시각 HH:MM>
   actor=$(user_name "$ACTOR")
   prev=$(prev_tag)
   line=$(change_line "$prev")
-  fields=$(jq -sc . <(field 배포자 "$actor") <(field 태그 "${TAG:-배포 후 생성}") <(field 소스 "$(source_label)"))
+  fields=$(jq -sc . <(field 배포자 "$actor") <(field 태그 "${TAG:-배포 후 생성}"))
   buttons=$(
     {
       button "실행 로그" "$(run_url)"
@@ -197,14 +198,14 @@ post_finish() { # <ts> <결과 success|failure|cancelled> <소요 분> <실패 �
     success)
       color="$COLOR_SUCCESS"
       title="🟢 [$REPO_NAME] $ENV_NAME 배포 완료${minutes:+ (${minutes}분)}"
-      fields=$(jq -sc . <(field 배포자 "$actor") <(field 태그 "${TAG:--}") <(field 소스 "$(source_label)"))
+      fields=$(jq -sc . <(field 배포자 "$actor") <(field 태그 "${TAG:--}"))
       buttons=$(
         {
           if [ -n "$release_url" ]; then button "릴리즈 노트" "$release_url" primary; fi
           button "실행 로그" "$(run_url)"
           if [ -n "$prev" ]; then button "변경 비교" "$(repo_url)/compare/$prev...$TAG"; fi
           next=$(next_env "$ENV_NAME")
-          if [ -n "$next" ]; then button "$next 배포하러 가기 ↗" "$(deploy_url)" primary; fi
+          if [ -n "$next" ]; then deploy_button "$next 배포하러 가기"; fi
         } | jq -sc .
       )
       ;;
@@ -213,8 +214,8 @@ post_finish() { # <ts> <결과 success|failure|cancelled> <소요 분> <실패 �
       title="⚪ [$REPO_NAME] $ENV_NAME 배포 취소"
       summary="$(mesc "$actor")님의 배포가 취소됐어요.${minutes:+ (${minutes}분)}"
       warn=$(tag_warning)
-      fields=$(jq -sc . <(field 태그 "${TAG:--}") <(field 소스 "$(source_label)"))
-      buttons=$({ button "실행 로그" "$(run_url)"; button "다시 배포하러 가기 ↗" "$(deploy_url)" primary; } | jq -sc .)
+      fields=$(jq -sc . <(field 태그 "${TAG:--}"))
+      buttons=$({ button "실행 로그" "$(run_url)"; deploy_button "다시 배포하러 가기"; } | jq -sc .)
       line=""
       ;;
     *)
@@ -226,8 +227,8 @@ post_finish() { # <ts> <결과 success|failure|cancelled> <소요 분> <실패 �
         summary="$(mesc "$actor")님의 배포가 실패했어요.${minutes:+ (${minutes}분)}"
       fi
       warn=$(tag_warning)
-      fields=$(jq -sc . <(field 태그 "${TAG:--}") <(field 소스 "$(source_label)"))
-      buttons=$({ button "실패 로그" "$(run_url)"; button "다시 배포하러 가기 ↗" "$(deploy_url)" primary; } | jq -sc .)
+      fields=$(jq -sc . <(field 태그 "${TAG:--}"))
+      buttons=$({ button "실패 로그" "$(run_url)"; deploy_button "다시 배포하러 가기"; } | jq -sc .)
       line=""
       ;;
   esac
