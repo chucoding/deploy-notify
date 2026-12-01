@@ -32,7 +32,8 @@ WORKFLOW_FILE="${WORKFLOW_FILE:-tag.yml}"
 TAG_JOB_NAME="${TAG_JOB_NAME:-tag}"
 RELEASE_ENV="${RELEASE_ENV-prd}"
 LOG_ENV_KEY="${LOG_ENV_KEY:-RAW_ENV}"
-GITHUB_EMOJI="${GITHUB_EMOJI-:github:}"
+# 커스텀 이모지가 없는 워크스페이스에서 글자로 찍히지 않게 기본은 아이콘 없음
+GITHUB_EMOJI="${GITHUB_EMOJI:-}"
 LOG_TAG_PREFIX="${LOG_TAG_PREFIX:-생성:}"
 DEFAULT_TAG_SUFFIX='[0-9]{8}-[0-9]{2,}'
 TAG_SUFFIX_PATTERN="${TAG_SUFFIX_PATTERN:-$DEFAULT_TAG_SUFFIX}"
@@ -116,16 +117,15 @@ resolve_meta() { # <상태 파일> <jobs JSON>
   st_set "$f" env "$env"
 }
 
-# 태그 잡 로그의 "<LOG_TAG_PREFIX> <태그> (<sha>)" 를 읽어 상태에 고정. 성공한 태그 잡이 없으면 다음 폴링에 다시 봄
+# 태그 잡 로그의 "<LOG_TAG_PREFIX> <태그> (<sha>)" 에서 태그를 읽어 상태에 고정. 성공한 태그 잡이 없으면 다음 폴링에 다시 봄
 resolve_tag() { # <상태 파일> <jobs JSON>
-  local f="$1" jobs="$2" jid line
+  local f="$1" jobs="$2" jid tag
   jid=$(jq -r --arg name "$TAG_JOB_NAME" '[.jobs[] | select(.name == $name and .status == "completed" and .conclusion == "success")][0].id // empty' <<< "$jobs")
   [ -n "$jid" ] || return 1
-  line=$(job_log "$jid" \
-    | sed -nE "s/^[^ ]+ $(re_escape "$LOG_TAG_PREFIX") ([A-Za-z0-9_-]+-$TAG_SUFFIX_PATTERN) \\(([0-9a-f]{7,})\\).*\$/\\1 \\2/p" | head -1)
-  [ -n "$line" ] || return 1
-  st_set "$f" tag "${line% *}"
-  st_set "$f" sha "${line#* }"
+  tag=$(job_log "$jid" \
+    | sed -nE "s/^[^ ]+ $(re_escape "$LOG_TAG_PREFIX") ([A-Za-z0-9_-]+-$TAG_SUFFIX_PATTERN) \\([0-9a-f]{7,}\\).*\$/\\1/p" | head -1)
+  [ -n "$tag" ] || return 1
+  st_set "$f" tag "$tag"
 }
 
 # 실패한 첫 스텝 이름. 스텝이 없는 실패(잡 타임아웃 등)는 잡 이름
@@ -137,7 +137,6 @@ failed_step() { # <jobs JSON>
 load_vars() { # <상태 파일>
   ENV_NAME=$(st_get "$1" env)
   TAG=$(st_get "$1" tag)
-  SHA=$(st_get "$1" sha)
 }
 
 handle_run() { # <id> <attempt> <status> <conclusion> <actor> <started_at> <updated_at>
