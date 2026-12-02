@@ -22,6 +22,12 @@ source "$ROOT/deploy-window.sh"
 # launchd 는 로그인 셸 PATH 를 받지 않음
 export PATH="/opt/homebrew/bin:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
+# gh 호출마다 시간 제한을 둠. 맥이 잠든 사이 끊긴 연결에서 gh 가 응답을 영영 기다리면
+# 그 폴링이 끝나지 않고, launchd 는 앞 실행이 끝나야 다음 실행을 띄워 폴링 전체가 멈춤 (2026-12-01 37시간)
+# macOS 에 timeout 명령이 없어 perl alarm 으로 감쌈. alarm 은 exec 뒤에도 남아 시간이 지나면 SIGALRM 으로 gh 를 끝냄
+GH_TIMEOUT="${GH_TIMEOUT:-60}"
+gh() { perl -e 'alarm shift; exec @ARGV or exit 127' "$GH_TIMEOUT" gh "$@"; }
+
 # config.sh 에서 빠진 값의 기본값. 빈 배열도 선언해 둬야 bash 3.2 의 set -u 에서 길이를 셀 수 있음
 for v in REPOS ENVIRONMENTS TAG_WARN_ENVS; do
   eval "[ -n \"\${$v+x}\" ] || $v=()"
