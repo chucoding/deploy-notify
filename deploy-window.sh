@@ -14,32 +14,38 @@
 #   REPO REPO_NAME STATE_DIR DRY_RUN log() re_escape()
 #   config.sh 의 DEPLOY_WINDOW_CONTEXT DEPLOY_WINDOW_FROM DEPLOY_WINDOW_UNTIL TAG_SUFFIX_PATTERN
 
-# 태그 이름 접두로 찾은 태그마다 "<이름>\t<커밋 sha>". 조회 실패면 1
-# annotated 태그는 object 가 태그 객체라 한 번 더 따라가 커밋을 얻음
+# 태그 이름 접두로 찾은 태그마다 "<이름>\t<object sha>\t<object type>". 조회 실패면 1
 dw_tags() { # <접두>
-  local rows name sha type
-  rows=$(gh api --paginate "repos/$REPO/git/matching-refs/tags/$1-" \
-    --jq '.[] | [(.ref | sub("^refs/tags/"; "")), .object.sha, .object.type] | @tsv' 2>/dev/null) || return 1
-  while IFS=$'\t' read -r name sha type; do
-    [ -n "$name" ] || continue
-    if [ "$type" = tag ]; then
-      sha=$(gh api "repos/$REPO/git/tags/$sha" --jq '.object.sha' 2>/dev/null) || return 1
-    fi
-    printf '%s\t%s\n' "$name" "$sha"
-  done <<< "$rows"
+  gh api --paginate "repos/$REPO/git/matching-refs/tags/$1-" \
+    --jq '.[] | [(.ref | sub("^refs/tags/"; "")), .object.sha, .object.type] | @tsv' 2>/dev/null
+}
+
+# 태그가 가리키는 커밋. annotated 태그는 object 가 태그 객체라 한 번 더 따라감. 조회 실패면 1
+# 배포 워크플로는 lightweight 태그를 만들어 보통은 API 를 더 부르지 않음
+dw_commit() { # <object sha> <object type>
+  if [ "$2" = tag ]; then
+    gh api "repos/$REPO/git/tags/$1" --jq '.object.sha' 2>/dev/null
+  else
+    printf '%s' "$1"
+  fi
 }
 
 # 확인 중이면 그 태그 이름, 아니면 빈 값. 조회 실패면 1
 dw_open_tag() {
-  local from until latest sha
+  local from until latest name sha type c
   from=$(dw_tags "$DEPLOY_WINDOW_FROM") || return 1
   latest=$(printf '%s\n' "$from" | grep -E "^$(re_escape "$DEPLOY_WINDOW_FROM")-$TAG_SUFFIX_PATTERN"$'\t' | sort -V | tail -1)
   [ -n "$latest" ] || return 0
-  sha="${latest#*$'\t'}"
+  IFS=$'\t' read -r name sha type <<< "$latest"
+  sha=$(dw_commit "$sha" "$type") || return 1
   until=$(dw_tags "$DEPLOY_WINDOW_UNTIL") || return 1
-  # grep -q 는 찾자마자 끝나 pipefail 에서 앞 명령의 SIGPIPE 로 "없음"이 될 수 있어 끝까지 읽음
-  printf '%s\n' "$until" | cut -f2 | grep -Fx -- "$sha" > /dev/null && return 0
-  printf '%s' "${latest%%$'\t'*}"
+  # lightweight 태그는 sha 비교만 하고, annotated 태그만 커밋을 따라가 비교함
+  while IFS=$'\t' read -r _ c type; do
+    [ -n "$c" ] || continue
+    if [ "$type" = tag ]; then c=$(dw_commit "$c" "$type") || return 1; fi
+    [ "$c" = "$sha" ] && return 0
+  done <<< "$until"
+  printf '%s' "$name"
 }
 
 # 기본 브랜치로 머지될 열린 PR 의 최신 커밋. 조회 실패면 1
@@ -89,6 +95,8 @@ sync_deploy_window() {
         keep=$(jq -c --arg s "$sha" '. + [$s]' <<< "$keep")
         log "$REPO_NAME deploy-window ${sha:0:7} pending ($tag)"
       else
+        # 앞서 pending 을 붙인 커밋이면 기록을 남겨야 창이 닫힐 때 success 로 풂
+        [ "${rec%%$'\t'*}" = pending ] && keep=$(jq -c --arg s "$sha" '. + [$s]' <<< "$keep")
         log "$REPO_NAME deploy-window ${sha:0:7} pending 게시 실패. 다음 폴링에 다시 시도"
       fi
     else
