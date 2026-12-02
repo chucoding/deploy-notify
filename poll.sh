@@ -115,6 +115,7 @@ job_log() { # <job id>
 }
 
 # 첫 잡 로그에서 환경을 읽어 상태에 고정. 잡이 아직 안 끝났으면 다음 폴링에 다시 봄
+# 로그 조회가 실패(시간 제한 포함)하면 2. 환경이 없는 실행(1)과 갈라 알림을 영구히 버리지 않게 함
 resolve_meta() { # <상태 파일> <jobs JSON>
   local f="$1" jobs="$2" first status jid text env
   first=$(jq -c '[.jobs[] | select(.started_at != null)] | sort_by(.started_at) | .[0] // empty' <<< "$jobs")
@@ -122,18 +123,20 @@ resolve_meta() { # <상태 파일> <jobs JSON>
   status=$(jq -r '.status' <<< "$first")
   [ "$status" = completed ] || return 1
   jid=$(jq -r '.id' <<< "$first")
-  text=$(job_log "$jid")
+  text=$(job_log "$jid") || return 2
   env=$(printf '%s\n' "$text" | sed -nE "s/^[^ ]+ +$(re_escape "$LOG_ENV_KEY"): *([A-Za-z0-9_-]+) *\$/\\1/p" | head -1)
   in_list "$env" "${ENVIRONMENTS[@]}" || return 1
   st_set "$f" env "$env"
 }
 
 # 태그 잡 로그의 "<LOG_TAG_PREFIX> <태그> (<sha>)" 에서 태그를 읽어 상태에 고정. 성공한 태그 잡이 없으면 다음 폴링에 다시 봄
+# 로그 조회가 실패하면 2. 태그 없이 결과를 게시하거나 Release 를 건너뛰지 않게 다음 폴링에 다시 봄
 resolve_tag() { # <상태 파일> <jobs JSON>
-  local f="$1" jobs="$2" jid tag
+  local f="$1" jobs="$2" jid text tag
   jid=$(jq -r --arg name "$TAG_JOB_NAME" '[.jobs[] | select(.name == $name and .status == "completed" and .conclusion == "success")][0].id // empty' <<< "$jobs")
   [ -n "$jid" ] || return 1
-  tag=$(job_log "$jid" \
+  text=$(job_log "$jid") || return 2
+  tag=$(printf '%s\n' "$text" \
     | sed -nE "s/^[^ ]+ $(re_escape "$LOG_TAG_PREFIX") ([A-Za-z0-9_-]+-$TAG_SUFFIX_PATTERN) \\([0-9a-f]{7,}\\).*\$/\\1/p" | head -1)
   [ -n "$tag" ] || return 1
   st_set "$f" tag "$tag"
@@ -168,14 +171,35 @@ handle_run() { # <id> <attempt> <status> <conclusion> <actor> <started_at> <upda
 
   jobs=$(gh api "repos/$REPO/actions/runs/$id/attempts/$attempt/jobs?per_page=50" 2>/dev/null) || return 0
 
-  if [ -z "$(st_get "$f" env)" ] && ! resolve_meta "$f" "$jobs"; then
+  local rc=0
+  [ -n "$(st_get "$f" env)" ] || resolve_meta "$f" "$jobs" || rc=$?
+  # 로그 조회 실패는 다음 폴링에 다시 봄. 실행이 끝난 지 STALE_MINUTES 가 지나도 못 받으면 매분 재시도하지 않고 접음
+  if [ "$rc" = 2 ]; then
+    if [ "$status" = completed ] && [ $(( now - $(iso_epoch "$updated") )) -gt $(( STALE_MINUTES * 60 )) ]; then
+      st_set "$f" "done" 1; st_set "$f" skipped log-unavailable
+      log "$REPO_NAME 실행 $id-$attempt 잡 로그를 끝내 받지 못해 알리지 않음"
+    else
+      log "$REPO_NAME 실행 $id-$attempt 잡 로그 조회 실패. 다음 폴링에 다시 봄"
+    fi
+    return 0
+  fi
+  if [ "$rc" != 0 ]; then
     if [ "$status" = completed ]; then
       st_set "$f" "done" 1; st_set "$f" skipped no-env
       log "$REPO_NAME 실행 $id-$attempt 환경을 로그에서 찾지 못해 알리지 않음"
     fi
     return 0
   fi
-  [ -n "$(st_get "$f" tag)" ] || resolve_tag "$f" "$jobs" || true
+  rc=0
+  [ -n "$(st_get "$f" tag)" ] || resolve_tag "$f" "$jobs" || rc=$?
+  # 태그 로그도 STALE_MINUTES 가 지나면 태그 없이 진행함 (결과 메시지는 올리되 Release 는 건너뜀)
+  if [ "$rc" = 2 ]; then
+    if [ "$status" != completed ] || [ $(( now - $(iso_epoch "$updated") )) -le $(( STALE_MINUTES * 60 )) ]; then
+      log "$REPO_NAME 실행 $id-$attempt 태그 잡 로그 조회 실패. 다음 폴링에 다시 봄"
+      return 0
+    fi
+    log "$REPO_NAME 실행 $id-$attempt 태그 잡 로그를 끝내 받지 못해 태그 없이 진행"
+  fi
   load_vars "$f"
 
   ts=$(st_get "$f" ts)
