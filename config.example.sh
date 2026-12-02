@@ -43,6 +43,13 @@ GITHUB_EMOJI=":github:"
 # 예: https://your-domain.atlassian.net/browse
 ISSUE_BROWSE_URL=""
 
+# 열린 PR 최신 커밋에 붙일 commit status 이름. 비우면 붙이지 않음
+# FROM 환경 태그가 가장 최근 커밋에 UNTIL 환경 태그가 아직 없으면 pending(확인 중), 그 커밋에 UNTIL 태그가 생기면 success(배포 창 열림)
+# 필수 검사로 두지 않는 한 머지를 막지 않음. gh 계정에 대상 저장소 쓰기 권한(statuses)이 필요함
+DEPLOY_WINDOW_CONTEXT="deploy-window"
+DEPLOY_WINDOW_FROM="stg"
+DEPLOY_WINDOW_UNTIL="prd"
+
 # 처음 본 실행이 이 시간(분)보다 전에 끝났으면 알리지 않음. 맥이 꺼져 있던 동안 끝난 배포가 한꺼번에 올라오지 않게 함
 STALE_MINUTES="${STALE_MINUTES:-15}"
 # 실행 목록을 저장소마다 최근 몇 개까지 볼지

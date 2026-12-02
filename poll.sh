@@ -17,6 +17,7 @@ if [ ! -f "$ROOT/config.sh" ]; then
 fi
 source "$ROOT/config.sh"
 source "$ROOT/notify.sh"
+source "$ROOT/deploy-window.sh"
 
 # launchd 는 로그인 셸 PATH 를 받지 않음
 export PATH="/opt/homebrew/bin:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
@@ -38,6 +39,10 @@ LOG_TAG_PREFIX="${LOG_TAG_PREFIX:-생성:}"
 DEFAULT_TAG_SUFFIX='[0-9]{8}-[0-9]{2,}'
 TAG_SUFFIX_PATTERN="${TAG_SUFFIX_PATTERN:-$DEFAULT_TAG_SUFFIX}"
 ISSUE_BROWSE_URL="${ISSUE_BROWSE_URL:-}"
+# 비우면 머지 박스 상태를 붙이지 않음. 열린 PR 전체에 보이는 동작이라 설정에서 켤 때만 돎
+DEPLOY_WINDOW_CONTEXT="${DEPLOY_WINDOW_CONTEXT:-}"
+DEPLOY_WINDOW_FROM="${DEPLOY_WINDOW_FROM:-stg}"
+DEPLOY_WINDOW_UNTIL="${DEPLOY_WINDOW_UNTIL:-prd}"
 DRY_RUN="${DRY_RUN:-0}"
 STALE_MINUTES="${STALE_MINUTES:-15}"
 RUNS_PER_REPO="${RUNS_PER_REPO:-10}"
@@ -219,6 +224,8 @@ for r in "${REPOS[@]}"; do
   # 소유자가 달라도 저장소 이름이 겹치지 않게 owner__repo 로 나눔
   STATE_DIR="$STATE_ROOT/${REPO//\//__}"
   mkdir -p "$STATE_DIR"
+  # 실행 알림과 따로 태그로 판정하므로, 실행 목록 조회 실패나 기준선 기록과 무관하게 먼저 돎
+  sync_deploy_window
   runs=$(gh api "repos/$REPO/actions/workflows/$WORKFLOW_FILE/runs?per_page=$RUNS_PER_REPO" \
     --jq '.workflow_runs[] | [.id, .run_attempt, .status, (.conclusion // ""), .triggering_actor.login, .run_started_at, .updated_at] | @tsv' 2>/dev/null) \
     || { log "$REPO 실행 목록 조회 실패"; continue; }
