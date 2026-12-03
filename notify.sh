@@ -4,7 +4,7 @@
 #
 # 호출 전에 정해 두는 값
 #   REPO(owner/repo) REPO_NAME RUN_ID ENV_NAME TAG(없으면 빈 값) ACTOR SLACK_TOKEN DRY_RUN log()
-#   config.sh 의 SLACK_CHANNEL WORKFLOW_FILE ENVIRONMENTS RELEASE_ENV TAG_WARN_ENVS TAG_SUFFIX_PATTERN ISSUE_BROWSE_URL GITHUB_EMOJI
+#   config.sh 의 SLACK_CHANNEL WORKFLOW_FILE ENVIRONMENTS RELEASE_ENV TAG_WARN_ENVS TAG_SUFFIX_PATTERN ISSUE_BROWSE_URL GITHUB_EMOJI RUNNING_EMOJI
 
 COLOR_RUNNING="#ECB22E"
 COLOR_SUCCESS="#2EB67D"
@@ -169,7 +169,7 @@ post_start() { # <시작 시각 HH:MM>
     } | jq -sc .
   )
   payload=$(mktemp)
-  message_payload "" "$COLOR_RUNNING" "🟡 [$REPO_NAME] $ENV_NAME 배포중" "" "$fields" \
+  message_payload "" "$COLOR_RUNNING" "${RUNNING_EMOJI:-🟡} [$REPO_NAME] $ENV_NAME 배포중" "" "$fields" \
     "${line:+$line · }시작 $1" "" "$buttons" > "$payload"
   res=$(slack chat.postMessage "$payload") || { rm -f "$payload"; return 1; }
   rm -f "$payload"

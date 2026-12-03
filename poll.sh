@@ -41,6 +41,8 @@ RELEASE_ENV="${RELEASE_ENV-prd}"
 LOG_ENV_KEY="${LOG_ENV_KEY:-RAW_ENV}"
 # 커스텀 이모지가 없는 워크스페이스에서 글자로 찍히지 않게 기본은 아이콘 없음
 GITHUB_EMOJI="${GITHUB_EMOJI:-}"
+# 배포중 아이콘. 비우면 notify.sh 가 🟡 를 씀
+RUNNING_EMOJI="${RUNNING_EMOJI:-}"
 LOG_TAG_PREFIX="${LOG_TAG_PREFIX:-생성:}"
 DEFAULT_TAG_SUFFIX='[0-9]{8}-[0-9]{2,}'
 TAG_SUFFIX_PATTERN="${TAG_SUFFIX_PATTERN:-$DEFAULT_TAG_SUFFIX}"

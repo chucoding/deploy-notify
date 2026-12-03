@@ -39,6 +39,10 @@ TAG_SUFFIX_PATTERN="[0-9]{8}-[0-9]{2,}"
 # 등록하지 않았으면 비워 둠(비우면 아이콘 없이 문구만 보임)
 GITHUB_EMOJI=":github:"
 
+# 배포중 메시지 제목 앞 아이콘. 워크스페이스에 커스텀 이모지(:loading2: 등)로 등록해 둬야 함
+# 등록하지 않았으면 비워 둠(비우면 🟡)
+RUNNING_EMOJI=":loading2:"
+
 # 릴리즈 요약에서 PR 제목의 이슈 키(ABC-123)를 링크할 주소. 비우면 링크하지 않음
 # 예: https://your-domain.atlassian.net/browse
 ISSUE_BROWSE_URL=""
