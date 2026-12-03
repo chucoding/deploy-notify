@@ -24,9 +24,23 @@ export PATH="/opt/homebrew/bin:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:/us
 
 # gh 호출마다 시간 제한을 둠. 맥이 잠든 사이 끊긴 연결에서 gh 가 응답을 영영 기다리면
 # 그 폴링이 끝나지 않고, launchd 는 앞 실행이 끝나야 다음 실행을 띄워 폴링 전체가 멈춤 (2026-12-01 37시간)
-# macOS 에 timeout 명령이 없어 perl alarm 으로 감쌈. alarm 은 exec 뒤에도 남아 시간이 지나면 SIGALRM 으로 gh 를 끝냄
+# macOS 에 timeout 명령이 없어 perl 로 감쌈. gh 를 자식으로 띄우고 시간이 지나면 TERM, 2초 뒤에도 남으면 KILL
+# alarm 뒤 exec 로 gh 에 SIGALRM 을 맡기던 방식은 Go 런타임이 SIGALRM 을 잡아 무시해 듣지 않았음 (2026-12-03 4시간 41분 멈춤)
+# 시간 초과는 124, 신호로 끝나면 128+신호 번호로 실패를 돌려줌
 GH_TIMEOUT="${GH_TIMEOUT:-60}"
-gh() { perl -e 'alarm shift; exec @ARGV or exit 127' "$GH_TIMEOUT" gh "$@"; }
+gh() {
+  perl -e '
+    my $t = shift;
+    my $pid = fork;
+    die "fork: $!" unless defined $pid;
+    if ($pid == 0) { exec @ARGV or exit 127 }
+    local $SIG{ALRM} = sub { kill "TERM", $pid; sleep 2; kill "KILL", $pid; waitpid($pid, 0); exit 124 };
+    alarm $t;
+    waitpid($pid, 0);
+    alarm 0;
+    exit($? & 127 ? 128 + ($? & 127) : $? >> 8);
+  ' "$GH_TIMEOUT" gh "$@"
+}
 
 # config.sh 에서 빠진 값의 기본값. 빈 배열도 선언해 둬야 bash 3.2 의 set -u 에서 길이를 셀 수 있음
 for v in REPOS ENVIRONMENTS TAG_WARN_ENVS; do
