@@ -273,14 +273,14 @@ for r in "${REPOS[@]}"; do
   # 실행 알림과 따로 태그로 판정하므로, 실행 목록 조회 실패나 기준선 기록과 무관하게 먼저 돎
   sync_deploy_window
   runs=$(gh api "repos/$REPO/actions/workflows/$WORKFLOW_FILE/runs?per_page=$RUNS_PER_REPO" \
-    --jq '.workflow_runs[] | [.id, .run_attempt, .status, (.conclusion // ""), .triggering_actor.login, .run_started_at, .updated_at] | @tsv' 2>/dev/null) \
+    --jq '.workflow_runs[] | [.id, .run_attempt, .status, .conclusion, .triggering_actor.login, .run_started_at, .updated_at] | map(. // "" | tostring) | join("\u001f")' 2>/dev/null) \
     || { log "$REPO 실행 목록 조회 실패"; continue; }
 
   # 이 저장소를 처음 볼 때는 지금 있는 실행을 모두 본 것으로 남김. 지난 배포가 알림으로 올라가거나
   # 지난 Release 환경 성공에 Release 가 만들어지지 않게 하려는 기준선
   # 드라이런 검증에서 지난 실행을 다시 보려면 DN_SKIP_BASELINE=1
   if [ ! -f "$STATE_DIR/.baseline" ] && [ "${DN_SKIP_BASELINE:-0}" != "1" ]; then
-    while IFS=$'\t' read -r id attempt _; do
+    while IFS=$'\x1f' read -r id attempt _; do
       [ -n "$id" ] || continue
       echo '{"done":"1","skipped":"baseline"}' > "$STATE_DIR/$id-$attempt.json"
     done <<< "$runs"
@@ -290,7 +290,9 @@ for r in "${REPOS[@]}"; do
   fi
 
   # 오래된 실행부터 처리해 같은 환경 배포가 순서대로 올라가게 함
-  while IFS=$'\t' read -r id attempt status conclusion actor started updated; do
+  # 구분자는 \x1f. 탭은 IFS 공백 문자라 연속된 탭이 하나로 합쳐져, 진행 중 실행처럼 conclusion 이 빈 줄에서
+  # 뒤 필드가 한 칸씩 당겨짐(배포자 자리에 시작 시각이 들어감, 2026-12-03)
+  while IFS=$'\x1f' read -r id attempt status conclusion actor started updated; do
     [ -n "$id" ] || continue
     handle_run "$id" "$attempt" "$status" "$conclusion" "$actor" "$started" "$updated"
   done < <(printf '%s\n' "$runs" | tail -r)
