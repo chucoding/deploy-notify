@@ -143,7 +143,8 @@ deploy_button() { # <문구>
 
 # Slack Web API 호출. 토큰은 curl 인자(argv)에 남기지 않도록 설정(stdin)으로 넘김
 # HTTP 200 에 ok:false 가 오므로 .ok 로 판정. 응답 JSON 을 출력. 드라이런이면 payload 만 남기고 가짜 ts 를 돌려줌
-slack() { # <메서드> <payload 파일>
+# 세 번째 인자로 준 오류 코드(예: already_reacted)는 실패로 보지 않음
+slack() { # <메서드> <payload 파일> [성공으로 볼 오류 코드]
   local res
   if [ "${DRY_RUN:-0}" = "1" ]; then
     log "[dry-run] Slack $1: $(jq -c . "$2")"
@@ -153,7 +154,8 @@ slack() { # <메서드> <payload 파일>
   res=$(printf 'header = "Authorization: Bearer %s"\n' "$SLACK_TOKEN" \
     | curl -sS -m 30 -K - -X POST "https://slack.com/api/$1" \
         -H 'Content-Type: application/json; charset=utf-8' --data-binary "@$2")
-  if [ "$(jq -r '.ok' <<< "$res" 2>/dev/null)" != true ]; then
+  if [ "$(jq -r '.ok' <<< "$res" 2>/dev/null)" != true ] \
+    && { [ -z "${3:-}" ] || [ "$(jq -r '.error // ""' <<< "$res" 2>/dev/null)" != "$3" ]; }; then
     log "Slack $1 실패: $(jq -r '.error // "unknown"' <<< "$res" 2>/dev/null || echo "$res")"
     return 1
   fi
@@ -270,35 +272,28 @@ post_finish() { # <결과 success|failure|cancelled> <소요 분> <실패 단계
   jq -r '.ts' <<< "$res"
 }
 
-# 성공 제목 아이콘. CELEBRATE_ENV(기본 prd)만 CELEBRATE_EMOJI(기본 tada, 한국어 Slack 에서 :짠:)로 축하하고 나머지는 🟢
+# CELEBRATE_ENV(기본 prd) 배포인지. 제목 아이콘과 리액션이 같은 판정을 쓰게 한 곳에 둠
 # qa 는 하루에도 여러 번 돌아 모든 성공에 붙이면 축하가 흔해짐
-success_icon() {
-  if [ -n "$CELEBRATE_ENV" ] && [ -n "$CELEBRATE_EMOJI" ] && [ "$ENV_NAME" = "$CELEBRATE_ENV" ]; then
-    printf ':%s:' "$CELEBRATE_EMOJI"
-  else
-    printf '🟢'
-  fi
+is_celebrate_env() {
+  [ -n "$CELEBRATE_ENV" ] && [ -n "$CELEBRATE_EMOJI" ] && [ "$ENV_NAME" = "$CELEBRATE_ENV" ]
 }
 
-# CELEBRATE_ENV 성공 메시지에 봇이 CELEBRATE_EMOJI 리액션을 먼저 달아 둠. 팀원이 한 번 눌러 축하에 참여하기 쉽게 함
+# 성공 제목 아이콘. 축하 환경은 CELEBRATE_EMOJI(기본 tada, 한국어 Slack 에서 :짠:), 나머지는 🟢
+success_icon() {
+  if is_celebrate_env; then printf ':%s:' "$CELEBRATE_EMOJI"; else printf '🟢'; fi
+}
+
+# 축하 환경 성공 메시지에 봇이 CELEBRATE_EMOJI 리액션을 먼저 달아 둠. 팀원이 한 번 눌러 축하에 참여하기 쉽게 함
 # 스코프 reactions:write 가 필요함. 이미 단 리액션(already_reacted)도 성공으로 봄
 add_celebrate_reaction() { # <ts>
-  local payload res
-  [ -n "$CELEBRATE_ENV" ] && [ -n "$CELEBRATE_EMOJI" ] && [ "$ENV_NAME" = "$CELEBRATE_ENV" ] || return 0
+  local payload rc=0
+  is_celebrate_env || return 0
   payload=$(mktemp)
   jq -n --arg channel "$SLACK_CHANNEL" --arg ts "$1" --arg name "$CELEBRATE_EMOJI" \
     '{channel: $channel, timestamp: $ts, name: $name}' > "$payload"
-  if [ "${DRY_RUN:-0}" = "1" ]; then
-    log "[dry-run] Slack reactions.add: $(jq -c . "$payload")"; rm -f "$payload"; return 0
-  fi
-  res=$(printf 'header = "Authorization: Bearer %s"\n' "$SLACK_TOKEN" \
-    | curl -sS -m 30 -K - -X POST "https://slack.com/api/reactions.add" \
-        -H 'Content-Type: application/json; charset=utf-8' --data-binary "@$payload")
+  slack reactions.add "$payload" already_reacted > /dev/null || rc=1
   rm -f "$payload"
-  case "$(jq -r 'if .ok then "ok" else .error end' <<< "$res" 2>/dev/null)" in
-    ok|already_reacted) return 0 ;;
-    *) log "Slack reactions.add 실패: $(jq -r '.error // "unknown"' <<< "$res" 2>/dev/null || echo "$res")"; return 1 ;;
-  esac
+  return $rc
 }
 
 # 봇이 올린 메시지 삭제. 자기 메시지는 chat:write 만으로 지울 수 있음
