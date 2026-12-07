@@ -1,7 +1,7 @@
 #!/bin/bash
 # GitHub Actions 배포 워크플로 실행을 읽어 Slack 메시지 하나로 알리는 폴러
 # 앱 저장소의 Actions 시간을 쓰지 않으려고 맥에서 돎. launchd 가 1분마다 실행 (install.sh)
-# 실행 하나마다 "배포중" 메시지를 올리고, 끝나면 같은 메시지를 결과로 고침. Release 환경 성공이면 GitHub Release 와 스레드 요약
+# 실행 하나마다 "배포중" 메시지를 올리고, 끝나면 그 메시지를 지우고 결과를 새로 게시. Release 환경 성공이면 GitHub Release 와 스레드 요약
 # 수동 실행: ./poll.sh   (DRY_RUN=1 이면 Slack 과 Release 를 건드리지 않고 로그에 payload 만 남김)
 #
 # 실행 하나의 환경과 태그는 실행 API 에 없어 잡 로그에서 읽음 (형식은 config.sh 의 LOG_* 값)
@@ -247,10 +247,33 @@ handle_run() { # <id> <attempt> <status> <conclusion> <actor> <started_at> <upda
   fi
 
   if [ -z "$(st_get "$f" finished)" ]; then
-    ts=$(post_finish "$ts" "$result" "$minutes" "$step" "$release_url") || return 0
+    local new_ts
+    new_ts=$(post_finish "$ts" "$result" "$minutes" "$step" "$release_url") || return 0
+    # 지울 배포중 ts 를 새 ts 와 함께 먼저 기록. 삭제가 끼어 있다 끊겨도 결과를 두 번 올리지 않음
+    [ -n "$ts" ] && st_set "$f" running_ts "$ts"
+    ts="$new_ts"
     st_set "$f" ts "$ts"
     st_set "$f" finished 1
     log "$REPO_NAME $ENV_NAME 결과 게시 ($result, $id-$attempt)"
+  fi
+
+  # 배포중 메시지 삭제. 실패하면 남은 단계는 진행하고 done 을 미뤄 다음 폴링에 다시 지움. 5번 실패하면 접음
+  local running_ts tries
+  running_ts=$(st_get "$f" running_ts)
+  if [ -n "$running_ts" ]; then
+    if delete_message "$running_ts"; then
+      st_set "$f" running_ts ""
+      running_ts=""
+    else
+      tries=$(st_get "$f" delete_tries)
+      tries=$(( ${tries:-0} + 1 ))
+      st_set "$f" delete_tries "$tries"
+      if [ "$tries" -ge 5 ]; then
+        log "$REPO_NAME 배포중 메시지($running_ts) 삭제를 5번 실패해 접음. 채널에서 직접 지워 주세요"
+        st_set "$f" running_ts ""
+        running_ts=""
+      fi
+    fi
   fi
 
   if [ -n "$release_url" ] && [ -z "$(st_get "$f" thread)" ]; then
@@ -261,6 +284,7 @@ handle_run() { # <id> <attempt> <status> <conclusion> <actor> <started_at> <upda
       return 0
     fi
   fi
+  [ -z "$running_ts" ] || return 0
   st_set "$f" "done" 1
 }
 

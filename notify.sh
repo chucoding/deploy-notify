@@ -133,7 +133,7 @@ slack() { # <메서드> <payload 파일>
   printf '%s' "$res"
 }
 
-# 본문 메시지 payload. ts 가 있으면 chat.update 용(전체 교체라 블록 전부를 다시 보냄)
+# 본문 메시지 payload. ts 가 있으면 chat.update 용(전체 교체라 블록 전부를 다시 보냄). 결과 메시지는 새로 게시하므로 지금은 빈 값으로만 부름
 message_payload() { # <ts> <color> <제목> <요약 mrkdwn> <fields JSON> <context> <경고 mrkdwn> <buttons JSON>
   jq -n --arg channel "$SLACK_CHANNEL" --arg ts "$1" --arg color "$2" --arg title "$3" --arg summary "$4" \
     --argjson fields "$5" --arg context "$6" --arg warn "$7" --argjson buttons "$8" '
@@ -187,10 +187,12 @@ tag_warning() {
     ":warning: 이 $ENV_NAME 태그가 남아 있으면 같은 커밋의 ${next:-다음} 배포가 $ENV_NAME 확인을 통과해요. 다시 배포하기 전에 지워 주세요." "$TAG"
 }
 
-# 결과로 메시지를 고침. ts 가 없으면(시작을 놓침) 새로 게시. 게시한 ts 를 출력
-post_finish() { # <ts> <결과 success|failure|cancelled> <소요 분> <실패 단계> <Release 주소>
-  local ts="$1" result="$2" minutes="$3" step="$4" release_url="$5"
-  local actor prev line title summary="" warn="" color fields buttons method payload res next
+# 결과 메시지를 새로 게시. 게시한 ts 를 출력. "배포중" 메시지(첫 인자 ts)는 호출한 쪽이 delete_message 로 지움
+# chat.update 로 고치면 Slack 이 알림도 안 읽음 표시도 띄우지 않아 배포가 끝난 것을 모름
+# 새로 올리고 앞 메시지를 지우면 배포 한 건당 메시지 하나는 그대로이고, 메시지는 완료 시각 위치로 내려옴
+post_finish() { # <배포중 ts(쓰지 않음)> <결과 success|failure|cancelled> <소요 분> <실패 단계> <Release 주소>
+  local result="$2" minutes="$3" step="$4" release_url="$5"
+  local actor prev line title summary="" warn="" color fields buttons payload res next
   actor=$(user_name "$ACTOR")
   prev=$(prev_tag)
   line=$(change_line "$prev")
@@ -232,13 +234,21 @@ post_finish() { # <ts> <결과 success|failure|cancelled> <소요 분> <실패 �
       line=""
       ;;
   esac
-  method=chat.update
-  [ -n "$ts" ] || method=chat.postMessage
   payload=$(mktemp)
-  message_payload "$ts" "$color" "$title" "$summary" "$fields" "$line" "$warn" "$buttons" > "$payload"
-  res=$(slack "$method" "$payload") || { rm -f "$payload"; return 1; }
+  message_payload "" "$color" "$title" "$summary" "$fields" "$line" "$warn" "$buttons" > "$payload"
+  res=$(slack chat.postMessage "$payload") || { rm -f "$payload"; return 1; }
   rm -f "$payload"
   jq -r '.ts' <<< "$res"
+}
+
+# 봇이 올린 메시지 삭제. 자기 메시지는 chat:write 만으로 지울 수 있음
+delete_message() { # <ts>
+  local payload rc=0
+  payload=$(mktemp)
+  jq -n --arg channel "$SLACK_CHANNEL" --arg ts "$1" '{channel: $channel, ts: $ts}' > "$payload"
+  slack chat.delete "$payload" > /dev/null || rc=1
+  rm -f "$payload"
+  return $rc
 }
 
 # Release 환경 성공 시 직전 성공 태그부터 GitHub Release 생성. 이미 있으면 그대로 씀. 주소를 출력
