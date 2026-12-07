@@ -43,7 +43,7 @@ gh() {
 }
 
 # config.sh 에서 빠진 값의 기본값. 빈 배열도 선언해 둬야 bash 3.2 의 set -u 에서 길이를 셀 수 있음
-for v in REPOS ENVIRONMENTS TAG_WARN_ENVS; do
+for v in REPOS ENVIRONMENTS TAG_WARN_ENVS DD_RUM_SERVICES; do
   eval "[ -n \"\${$v+x}\" ] || $v=()"
 done
 [ "${#REPOS[@]}" -gt 0 ] && [ -n "${SLACK_CHANNEL:-}" ] || { echo "config.sh 에 REPOS 와 SLACK_CHANNEL 을 채우세요" >&2; exit 1; }
@@ -65,6 +65,9 @@ ISSUE_BROWSE_URL="${ISSUE_BROWSE_URL:-}"
 DEPLOY_WINDOW_CONTEXT="${DEPLOY_WINDOW_CONTEXT:-}"
 DEPLOY_WINDOW_FROM="${DEPLOY_WINDOW_FROM:-stg}"
 DEPLOY_WINDOW_UNTIL="${DEPLOY_WINDOW_UNTIL:-prd}"
+# 완료 메시지의 Datadog RUM 버튼. DD_RUM_SERVICES(owner/repo=RUM service)에 없는 저장소는 버튼 없음
+DD_RUM_ENV="${DD_RUM_ENV:-prd}"
+DD_SITE="${DD_SITE:-datadoghq.com}"
 DRY_RUN="${DRY_RUN:-0}"
 STALE_MINUTES="${STALE_MINUTES:-15}"
 RUNS_PER_REPO="${RUNS_PER_REPO:-10}"
@@ -232,6 +235,7 @@ handle_run() { # <id> <attempt> <status> <conclusion> <actor> <started_at> <upda
     *) result=failure ;;
   esac
   minutes=$(( ( $(iso_epoch "$updated") - $(iso_epoch "$started") + 59 ) / 60 ))
+  FINISHED_AT=$(iso_epoch "$updated")
   step=""
   [ "$result" = failure ] && step=$(failed_step "$jobs")
 

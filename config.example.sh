@@ -54,6 +54,15 @@ DEPLOY_WINDOW_CONTEXT="deploy-window"
 DEPLOY_WINDOW_FROM="stg"
 DEPLOY_WINDOW_UNTIL="prd"
 
+# DD_RUM_ENV(기본 prd) 완료 메시지에 그 버전의 Datadog RUM 탐색기 버튼을 붙일 저장소. "<owner/repo>=<RUM service>"
+# 앱이 RUM 을 version=<배포 태그> 로 보내야 함. 링크만 만들므로 Datadog 키는 필요 없음. 비우면 버튼 없음
+DD_RUM_SERVICES=(
+  # your-org/web-app=web-app
+)
+DD_RUM_ENV="prd"
+# Datadog 사이트. US1 이면 datadoghq.com, 그 밖에는 us3.datadoghq.com, datadoghq.eu, ap1.datadoghq.com 등
+DD_SITE="datadoghq.com"
+
 # 처음 본 실행이 이 시간(분)보다 전에 끝났으면 알리지 않음. 맥이 꺼져 있던 동안 끝난 배포가 한꺼번에 올라오지 않게 함
 STALE_MINUTES="${STALE_MINUTES:-15}"
 # 실행 목록을 저장소마다 최근 몇 개까지 볼지

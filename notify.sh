@@ -3,8 +3,9 @@
 # 실행 위치와 무관하게 짜 둠: 나중에 앱 저장소 Actions 로 옮길 때 같은 함수를 부르면 됨
 #
 # 호출 전에 정해 두는 값
-#   REPO(owner/repo) REPO_NAME RUN_ID ENV_NAME TAG(없으면 빈 값) ACTOR SLACK_TOKEN DRY_RUN log()
+#   REPO(owner/repo) REPO_NAME RUN_ID ENV_NAME TAG(없으면 빈 값) ACTOR FINISHED_AT(끝난 시각 epoch, post_finish 만) SLACK_TOKEN DRY_RUN log()
 #   config.sh 의 SLACK_CHANNEL WORKFLOW_FILE ENVIRONMENTS RELEASE_ENV TAG_WARN_ENVS TAG_SUFFIX_PATTERN ISSUE_BROWSE_URL GITHUB_EMOJI RUNNING_EMOJI
+#   DD_RUM_SERVICES DD_RUM_ENV DD_SITE
 
 COLOR_RUNNING="#ECB22E"
 COLOR_SUCCESS="#2EB67D"
@@ -109,6 +110,32 @@ field() { # <제목> <값(이스케이프 전)>
   jq -nc --arg k "$1" --arg v "$(mesc "$2")" '{type: "mrkdwn", text: ("*" + $k + "*\n" + $v)}'
 }
 
+# DD_RUM_SERVICES 에서 이 저장소의 RUM service. 없으면 빈 값
+rum_service() {
+  local e
+  for e in ${DD_RUM_SERVICES[@]+"${DD_RUM_SERVICES[@]}"}; do
+    if [ "${e%%=*}" = "$REPO" ]; then printf '%s' "${e#*=}"; return 0; fi
+  done
+}
+
+# 이 버전의 Datadog RUM 탐색기 주소. 배포가 끝난 뒤 24시간, service 와 version(배포 태그)으로 거름
+# 지표를 폴러가 집계해 올리지 않는 이유: 배포 직후는 새 버전 세션이 거의 없고, 다음 날 오전 집계도 표본이 작아
+# 직전 버전과 차이를 가르기 어려웠음. 새 에러는 Datadog Error Tracking 모니터가 실시간으로 알리는 편이 빠름
+# 링크라 Datadog 키가 필요 없음. RUM service 가 없거나 DD_RUM_ENV 가 아니면 빈 값
+datadog_url() {
+  local svc from_ms web
+  svc=$(rum_service)
+  [ -n "$svc" ] && [ -n "$TAG" ] && [ -n "${FINISHED_AT:-}" ] && [ "$ENV_NAME" = "$DD_RUM_ENV" ] || return 0
+  # datadoghq.com 처럼 점이 하나면 app. 을 붙이고, us3.datadoghq.com 같은 리전 주소는 그대로
+  case "$DD_SITE" in
+    *.*.*) web="https://$DD_SITE" ;;
+    *) web="https://app.$DD_SITE" ;;
+  esac
+  from_ms=$(( FINISHED_AT * 1000 ))
+  jq -rn --arg web "$web" --arg q "service:$svc version:$TAG" --arg f "$from_ms" --arg t "$(( from_ms + 86400000 ))" \
+    '$web + "/rum/sessions?query=" + ($q | @uri) + "&from_ts=" + $f + "&to_ts=" + $t + "&live=false"'
+}
+
 # 배포 페이지 링크 버튼. 실행이 아니라 이동이므로 primary 없이 아웃라인으로 두고 GitHub 아이콘을 붙임
 deploy_button() { # <문구>
   button "${GITHUB_EMOJI:+$GITHUB_EMOJI }$1" "$(deploy_url)"
@@ -192,7 +219,7 @@ tag_warning() {
 # 새로 올리고 앞 메시지를 지우면 배포 한 건당 메시지 하나는 그대로이고, 메시지는 완료 시각 위치로 내려옴
 post_finish() { # <배포중 ts(쓰지 않음)> <결과 success|failure|cancelled> <소요 분> <실패 단계> <Release 주소>
   local result="$2" minutes="$3" step="$4" release_url="$5"
-  local actor prev line title summary="" warn="" color fields buttons payload res next
+  local actor prev line title summary="" warn="" color fields buttons payload res next dd_url
   actor=$(user_name "$ACTOR")
   prev=$(prev_tag)
   line=$(change_line "$prev")
@@ -201,9 +228,11 @@ post_finish() { # <배포중 ts(쓰지 않음)> <결과 success|failure|cancelle
       color="$COLOR_SUCCESS"
       title="🟢 [$REPO_NAME] $ENV_NAME 배포 완료${minutes:+ (${minutes}분)}"
       fields=$(jq -sc . <(field 배포자 "$actor") <(field 태그 "${TAG:--}"))
+      dd_url=$(datadog_url)
       buttons=$(
         {
           if [ -n "$release_url" ]; then button "릴리즈 노트" "$release_url" primary; fi
+          if [ -n "$dd_url" ]; then button "Datadog RUM" "$dd_url"; fi
           button "실행 로그" "$(run_url)"
           if [ -n "$prev" ]; then button "변경 비교" "$(repo_url)/compare/$prev...$TAG"; fi
           next=$(next_env "$ENV_NAME")

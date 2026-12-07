@@ -18,6 +18,14 @@ GitHub Actions 배포 워크플로의 실행을 읽어 Slack 채널에 알리는
 - `RELEASE_ENV`(기본 `prd`) 환경의 배포가 성공하면 직전 성공 태그부터 GitHub Release를 만들고, 메시지 스레드에 기능, 수정, 기타로 나눈 릴리즈 요약을 답니다.
 - `TAG_WARN_ENVS`(기본 `stg`) 환경의 배포가 실패하거나 취소되면, 남은 태그를 지우는 명령을 함께 보여 줍니다. 다음 환경 배포가 앞 환경 태그로 사전 확인을 하는 워크플로에서 쓰는 안내입니다.
 
+## Datadog RUM 버튼
+
+`DD_RUM_SERVICES`에 `<owner/repo>=<RUM service>`로 적은 저장소는 `DD_RUM_ENV`(기본 `prd`) 완료 메시지에 `Datadog RUM` 버튼을 붙입니다. 그 버전(`service`, `version=<배포 태그>`)의 RUM 탐색기를 배포가 끝난 뒤 24시간 범위로 엽니다.
+
+- 링크만 만들므로 Datadog 키가 필요 없습니다. 앱이 RUM SDK `init`에 `service`와 `version: <배포 태그>`를 넣어 보내야 합니다.
+- 지표를 폴러가 집계해 스레드에 올리지 않습니다. 업무 시간에 쓰는 서비스는 오후 배포 직후에 새 버전 세션이 거의 없고(실측 15분 동안 1건), 다음 날 오전까지 모아도 세션 수백 건이라 에러 세션 한두 건이 에러율을 크게 흔들어 직전 버전과의 차이를 가르기 어려웠습니다.
+- 새 에러는 Datadog Error Tracking 모니터의 `New Issue` 조건으로 Slack에 바로 알리는 편이 빠릅니다. 버전 간 비교는 Datadog RUM Deployment Tracking 화면에서 봅니다.
+
 ## 머지 박스의 배포 창 상태
 
 `DEPLOY_WINDOW_CONTEXT`(예시 `deploy-window`)를 채우면, 기본 브랜치로 향하는 열린 PR의 최신 커밋에 commit status를 붙입니다. 리뷰봇의 머지 주의 문구는 리뷰한 시점에만 붙어서, 리뷰를 받은 뒤 stg가 시작된 PR은 머지하는 사람에게 경고가 보이지 않기 때문입니다.
