@@ -69,6 +69,11 @@ DD_RUM_ENV="prd"
 # Datadog 사이트. US1 이면 datadoghq.com, 그 밖에는 us3.datadoghq.com, datadoghq.eu, ap1.datadoghq.com 등
 DD_SITE="datadoghq.com"
 
+# 채널에 앱과 환경별 최신 태그를 모은 현황판 메시지를 두고 배포가 시작되거나 끝날 때 고침. 0 이면 올리지 않음
+# 처음 올라간 현황판은 채널에서 직접 고정해 둠
+STATUS_BOARD="1"
+STATUS_BOARD_TITLE="환경별 배포 현황"
+
 # 처음 본 실행이 이 시간(분)보다 전에 끝났으면 알리지 않음. 맥이 꺼져 있던 동안 끝난 배포가 한꺼번에 올라오지 않게 함
 STALE_MINUTES="${STALE_MINUTES:-15}"
 # 실행 목록을 저장소마다 최근 몇 개까지 볼지

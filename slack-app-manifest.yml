@@ -11,7 +11,7 @@ features:
 oauth_config:
   scopes:
     bot:
-      # chat.postMessage 로 게시, chat.delete 로 결과를 올린 뒤 배포중 메시지 삭제
+      # chat.postMessage 로 게시, chat.delete 로 결과를 올린 뒤 배포중 메시지 삭제, chat.update 로 현황판 갱신
       - chat:write
 settings:
   org_deploy_enabled: false

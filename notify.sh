@@ -143,8 +143,10 @@ deploy_button() { # <문구>
 
 # Slack Web API 호출. 토큰은 curl 인자(argv)에 남기지 않도록 설정(stdin)으로 넘김
 # HTTP 200 에 ok:false 가 오므로 .ok 로 판정. 응답 JSON 을 출력. 드라이런이면 payload 만 남기고 가짜 ts 를 돌려줌
+# 실패하면 Slack 오류 코드를 SLACK_ERROR 에 남김. $(...) 로 부르면 서브셸이라 남지 않으므로 파일로 받아야 함
 slack() { # <메서드> <payload 파일>
   local res
+  SLACK_ERROR=""
   if [ "${DRY_RUN:-0}" = "1" ]; then
     log "[dry-run] Slack $1: $(jq -c . "$2")"
     printf '{"ok":true,"ts":"dry-%s"}' "$(date +%s)"
@@ -154,7 +156,8 @@ slack() { # <메서드> <payload 파일>
     | curl -sS -m 30 -K - -X POST "https://slack.com/api/$1" \
         -H 'Content-Type: application/json; charset=utf-8' --data-binary "@$2")
   if [ "$(jq -r '.ok' <<< "$res" 2>/dev/null)" != true ]; then
-    log "Slack $1 실패: $(jq -r '.error // "unknown"' <<< "$res" 2>/dev/null || echo "$res")"
+    SLACK_ERROR=$(jq -r '.error // "unknown"' <<< "$res" 2>/dev/null || echo unknown)
+    log "Slack $1 실패: $SLACK_ERROR"
     return 1
   fi
   printf '%s' "$res"
@@ -183,21 +186,25 @@ message_payload() { # <color> <제목> <요약 mrkdwn> <fields JSON> <context> <
 }
 
 # "배포중" 메시지 게시. 게시한 ts 를 출력
+# status.sh 를 함께 불러 두면 첫 환경이 아닌 배포에 다른 앱 현황과 그 앱의 배포 버튼을 붙임
 post_start() { # <시작 시각 HH:MM>
-  local actor prev line fields buttons payload res
+  local actor prev line fields buttons payload res others="" others_text=""
   actor=$(user_name "$ACTOR")
   prev=$(prev_tag)
   line=$(change_line "$prev")
   fields=$(jq -sc . <(field 배포자 "$actor") <(field 태그 "${TAG:-배포 후 생성}"))
+  if declare -F other_apps_status > /dev/null; then others=$(other_apps_status); fi
+  if [ -n "$others" ]; then others_text=$(jq -r '.text' <<< "$others"); fi
   buttons=$(
     {
       button "실행 로그" "$(run_url)"
       if [ -n "$prev" ]; then button "변경 비교" "$(repo_url)/compare/$prev...$TAG"; fi
+      if [ -n "$others" ]; then jq -c '.buttons[]' <<< "$others"; fi
     } | jq -sc .
   )
   payload=$(mktemp)
   message_payload "$COLOR_RUNNING" "${RUNNING_EMOJI:-🟡} [$REPO_NAME] $ENV_NAME 배포중" "" "$fields" \
-    "${line:+$line · }시작 $1" "" "$buttons" > "$payload"
+    "${line:+$line · }시작 $1" "$others_text" "$buttons" > "$payload"
   res=$(slack chat.postMessage "$payload") || { rm -f "$payload"; return 1; }
   rm -f "$payload"
   jq -r '.ts' <<< "$res"

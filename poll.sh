@@ -2,6 +2,7 @@
 # GitHub Actions 배포 워크플로 실행을 읽어 Slack 메시지 하나로 알리는 폴러
 # 앱 저장소의 Actions 시간을 쓰지 않으려고 맥에서 돎. launchd 가 1분마다 실행 (install.sh)
 # 실행 하나마다 "배포중" 메시지를 올리고, 끝나면 그 메시지를 지우고 결과를 새로 게시. Release 환경 성공이면 GitHub Release 와 스레드 요약
+# 폴링 끝에 시작되거나 끝난 배포가 있으면 채널 현황판을 다시 그림 (status.sh)
 # 수동 실행: ./poll.sh   (DRY_RUN=1 이면 Slack 과 Release 를 건드리지 않고 로그에 payload 만 남김)
 #
 # 실행 하나의 환경과 태그는 실행 API 에 없어 잡 로그에서 읽음 (형식은 config.sh 의 LOG_* 값)
@@ -18,6 +19,7 @@ fi
 source "$ROOT/config.sh"
 source "$ROOT/notify.sh"
 source "$ROOT/deploy-window.sh"
+source "$ROOT/status.sh"
 
 # launchd 는 로그인 셸 PATH 를 받지 않음
 export PATH="/opt/homebrew/bin:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
@@ -71,6 +73,9 @@ DEPLOY_WINDOW_UNTIL="${DEPLOY_WINDOW_UNTIL:-prd}"
 # 완료 메시지의 Datadog RUM 버튼. DD_RUM_SERVICES(owner/repo=RUM service)에 없는 저장소는 버튼 없음
 DD_RUM_ENV="${DD_RUM_ENV:-prd}"
 DD_SITE="${DD_SITE:-datadoghq.com}"
+# 채널의 환경별 배포 현황판. 0 이면 올리지 않음
+STATUS_BOARD="${STATUS_BOARD:-1}"
+STATUS_BOARD_TITLE="${STATUS_BOARD_TITLE:-환경별 배포 현황}"
 DRY_RUN="${DRY_RUN:-0}"
 STALE_MINUTES="${STALE_MINUTES:-15}"
 RUNS_PER_REPO="${RUNS_PER_REPO:-10}"
@@ -235,6 +240,7 @@ handle_run() { # <id> <attempt> <status> <conclusion> <actor> <started_at> <upda
     ts=$(post_start "$(TZ=Asia/Seoul date -r "$(iso_epoch "$started")" +%H:%M)") || return 0
     st_set "$f" ts "$ts"
     log "$REPO_NAME $ENV_NAME 배포중 게시 ($id-$attempt, ts $ts)"
+    board_start "$(user_name "$ACTOR")"
     return 0
   fi
   [ "$status" = completed ] || return 0
@@ -267,6 +273,7 @@ handle_run() { # <id> <attempt> <status> <conclusion> <actor> <started_at> <upda
     st_merge "$f" "$(jq -nc --arg ts "$new_ts" --arg run "$ts" '{ts: $ts, running_ts: $run, finished: "1"}')"
     ts="$new_ts"
     log "$REPO_NAME $ENV_NAME 결과 게시 ($result, $id-$attempt)"
+    board_finish "$result" "$(user_name "$ACTOR")"
   fi
 
   # 배포중 메시지 삭제. 실패하면 남은 단계는 진행하고 done 을 미뤄 다음 폴링에 다시 지움. 5번 실패하면 접음
@@ -334,6 +341,9 @@ for r in "${REPOS[@]}"; do
   done < <(printf '%s\n' "$runs" | tail -r)
 done
 
-# 30일 지난 상태 파일 정리
-find "$STATE_ROOT" -name '*.json' -mtime +30 -delete 2>/dev/null
+# 이번 폴링에 시작되거나 끝난 배포가 있으면 현황판을 한 번 다시 그림
+board_sync
+
+# 30일 지난 상태 파일 정리. 현황판 기록은 배포가 뜸해도 메시지 ts 를 잃지 않게 남김
+find "$STATE_ROOT" -name '*.json' ! -name board.json -mtime +30 -delete 2>/dev/null
 exit 0
