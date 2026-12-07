@@ -6,6 +6,7 @@
 #    고정은 사람이 채널에서 한 번 함. 봇이 고정하려면 pins:write 스코프가 더 필요해 넣지 않음
 #
 # 현황은 태그로 판정함. 맥이 꺼진 동안 끝난 배포도 다음 폴링에 반영되게 하려는 것
+#   태그만으로는 배포중이거나 실패, 취소로 남은 태그를 가를 수 없어 이 폴러가 본 실행의 기록(running, failed)을 함께 봄
 #   배포자와 시각은 태그에 없어 이 폴러가 알린 배포만 기록(board.json)에서 붙임
 #
 # 호출 전에 정해 두는 값
@@ -61,7 +62,18 @@ board_edit() { # <jq 식> [jq 인자...]
   local f tmp
   f=$(board_file)
   tmp=$(mktemp)
-  { [ -f "$f" ] && cat "$f" || echo '{}'; } | jq "${@:2}" "($1) | .dirty = true" > "$tmp" && mv "$tmp" "$f"
+  if { [ -f "$f" ] && cat "$f" || echo '{}'; } | jq "${@:2}" "($1) | .dirty = true" > "$tmp"; then
+    mv "$tmp" "$f"
+  else
+    rm -f "$tmp"
+    log "현황판 기록($f) 갱신 실패. 다음 폴링의 board_sync 가 기록을 확인함"
+  fi
+}
+
+# 현황판을 다시 그리라는 표시만 남김. 알림 없이 건너뛴 실행(늦게 본 실행 등)도 태그가 바뀌었을 수 있음
+board_touch() {
+  [ "$STATUS_BOARD" = 1 ] || return 0
+  board_edit '.'
 }
 
 # 배포 시작을 기록
@@ -72,14 +84,27 @@ board_start() { # <배포자 이름>
 }
 
 # 배포 결과를 기록. 성공이면 그 태그의 배포자와 시각을 남기고, 어떤 결과든 이 실행의 배포중 표시는 지움
+# 실패, 취소는 태그가 남을 수 있어(배포 잡 전에 태그를 만드는 워크플로) 그 태그를 failed 로 남겨 최신 배포로 보이지 않게 함
 board_finish() { # <결과> <배포자 이름>
   [ "$STATUS_BOARD" = 1 ] || return 0
   board_edit '
     .apps[$r][$e] = ((.apps[$r][$e] // {})
-      | if $res == "success" and $t != "" then .tag = $t | .actor = $a | .at = ($at | tonumber) else . end
+      | if $res == "success" and $t != "" then .tag = $t | .actor = $a | .at = ($at | tonumber) | del(.failed)
+        elif $res == "success" and .failed.run == $run then del(.failed)
+        elif $res != "success" and $t != "" then .failed = {tag: $t, result: $res, run: $run}
+        else . end
       | if .running.run == $run then del(.running) else . end)' \
     --arg r "$REPO" --arg e "$ENV_NAME" --arg t "$TAG" --arg a "$2" --arg run "$RUN_ID" \
     --arg res "$1" --arg at "${FINISHED_AT:-$(date +%s)}"
+}
+
+# 기록상 이 태그의 상태. running(배포중), failure|cancelled(남은 태그), 그 밖은 빈 값
+# 태그만으로는 진행 중이거나 실패한 배포의 태그를 가를 수 없어 이 폴러가 본 실행의 기록으로 가름
+tag_state() { # <기록 JSON> <태그>
+  jq -r --arg t "$2" --argjson ttl "$BOARD_RUNNING_TTL" --argjson now "$(date +%s)" '
+    if .running and ($now - (.running.since // 0)) < $ttl then "running"
+    elif $t != "" and .failed.tag == $t then .failed.result
+    else "" end' <<< "$1"
 }
 
 # 배포중 메시지에 붙일 다른 앱 현황. {"text": mrkdwn, "buttons": [...]} 를 출력. 붙일 것이 없으면 빈 값
@@ -102,7 +127,14 @@ other_apps_status() {
       when=" ($(rel_day "$(jq -r '.at' <<< "$rec")" time))"
     fi
     state=""
-    if [ -z "$tag" ]; then
+    case "$(tag_state "$rec" "$tag")" in
+      running) state="${RUNNING_EMOJI:-🟡} 배포중" ;;
+      failure) state=":warning: 이 태그의 배포 실패" ;;
+      cancelled) state=":warning: 이 태그의 배포 취소" ;;
+    esac
+    if [ -n "$state" ]; then
+      :
+    elif [ -z "$tag" ]; then
       state=":warning: 아직 $ENV_NAME 배포 없음"
     elif [ -n "$base" ]; then
       ahead=$(ahead_count "$r" "$tag" "$base")
@@ -131,13 +163,17 @@ board_clock() {
 
 # 현황판 칸 하나의 mrkdwn
 board_cell() { # <환경> <최신 태그> <기록 JSON> <다음 환경 대비 앞선 커밋 수> <다음 환경>
-  local env="$1" tag="$2" rec="$3" ahead="$4" next="$5" rtag ractor since text
-  since=$(jq -r '.running.since // 0' <<< "$rec")
-  if [ $(( $(date +%s) - since )) -lt "$BOARD_RUNNING_TTL" ]; then
+  local env="$1" tag="$2" rec="$3" ahead="$4" next="$5" rtag ractor text state ok
+  state=$(tag_state "$rec" "$tag")
+  if [ "$state" = running ]; then
     rtag=$(jq -r '.running.tag // ""' <<< "$rec")
     ractor=$(jq -r '.running.actor // ""' <<< "$rec")
     text="${RUNNING_EMOJI:-🟡} $(mesc "${rtag:+$rtag }배포중")"
     [ -n "$ractor" ] && text+=$'\n'"$(mesc "$ractor")"
+  elif [ "$state" = failure ] || [ "$state" = cancelled ]; then
+    text=":red_circle: $(mesc "$tag") 배포 $([ "$state" = failure ] && echo 실패 || echo 취소)"
+    ok=$(jq -r '.tag // ""' <<< "$rec")
+    [ -n "$ok" ] && text+=$'\n'"마지막 성공 $(mesc "$ok")"
   else
     text="$(mesc "${tag:--}")"
     if [ -n "$tag" ] && [ "${ahead:-0}" != 0 ] && [ -n "$ahead" ]; then
@@ -153,9 +189,19 @@ board_cell() { # <환경> <최신 태그> <기록 JSON> <다음 환경 대비 �
 # 확인 대상 환경은 마지막 앞 환경(stg). 마지막 환경(prd)에 아직 없는 커밋이 있으면 경고
 board_sync() {
   [ "$STATUS_BOARD" = 1 ] || return 0
-  local f r e i n tag rec ahead next fields sections='[]' payload res ts check="" last=""
+  local f r e i n tag rec ahead next nbase nrec fields sections='[]' payload res ts check="" last=""
   f=$(board_file)
-  [ -f "$f" ] || echo '{"dirty": true}' > "$f"
+  if [ ! -f "$f" ] || ! jq -e 'type == "object"' "$f" > /dev/null 2>&1; then
+    # 기록이 깨지면 dirty 판정도 못 해 현황판이 조용히 멈춤. 메시지 ts 를 잃으므로 새로 올리고 다시 고정해야 함
+    [ -f "$f" ] && log "현황판 기록($f)이 깨져 새로 만듦. 새 현황판이 올라가면 채널에 다시 고정해 주세요"
+    echo '{"dirty": true}' > "$f"
+  fi
+  # 결과를 끝내 처리하지 못한 실행의 배포중 표시는 BOARD_RUNNING_TTL 이 지나면 지우고 다시 그림
+  if jq -e --argjson now "$(date +%s)" --argjson ttl "$BOARD_RUNNING_TTL" \
+       'any(.apps[]?[]?; .running and ($now - (.running.since // 0)) >= $ttl)' "$f" > /dev/null 2>&1; then
+    board_edit '.apps |= map_values(map_values(if .running and ($now - (.running.since // 0)) >= $ttl then del(.running) else . end))' \
+      --argjson now "$(date +%s)" --argjson ttl "$BOARD_RUNNING_TTL"
+  fi
   [ "$(jq -r '.dirty // false' "$f")" = true ] || return 0
   n=${#ENVIRONMENTS[@]}
   if [ "$n" -ge 2 ]; then check="${ENVIRONMENTS[$((n - 2))]}"; last="${ENVIRONMENTS[$((n - 1))]}"; fi
@@ -176,7 +222,14 @@ board_sync() {
       ahead=""; next=""
       if [ "$e" = "$check" ] && [ -n "$tag" ] && [ -n "${tags[$((n - 1))]}" ]; then
         next="$last"
-        ahead=$(ahead_count "$r" "${tags[$((n - 1))]}" "$tag")
+        # 마지막 환경의 최신 태그가 실패, 취소로 남은 태그면 비교 기준을 마지막 성공 태그로 바꿈
+        # 그대로 쓰면 배포되지 않은 커밋이 이미 올라간 것으로 보여 경고가 사라짐
+        nbase="${tags[$((n - 1))]}"
+        nrec=$(board_record "$r" "$last")
+        case "$(tag_state "$nrec" "$nbase")" in
+          failure|cancelled) nbase=$(jq -r '.tag // ""' <<< "$nrec") ;;
+        esac
+        if [ -n "$nbase" ]; then ahead=$(ahead_count "$r" "$nbase" "$tag"); fi
       fi
       rec=$(board_record "$r" "$e")
       fields=$(jq -c --argjson c "$(board_cell "$e" "$tag" "$rec" "$ahead" "$next")" '. + [$c]' <<< "$fields")

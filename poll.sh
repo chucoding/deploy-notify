@@ -196,6 +196,7 @@ handle_run() { # <id> <attempt> <status> <conclusion> <actor> <started_at> <upda
   if [ ! -f "$f" ]; then
     if [ "$status" = completed ] && [ $(( now - $(iso_epoch "$updated") )) -gt $(( STALE_MINUTES * 60 )) ]; then
       st_set "$f" "done" 1; st_set "$f" skipped stale
+      board_touch
       log "$REPO_NAME 실행 $id-$attempt 은 $updated 에 끝나 알리지 않음"
       return 0
     fi
@@ -210,6 +211,7 @@ handle_run() { # <id> <attempt> <status> <conclusion> <actor> <started_at> <upda
   if [ "$rc" = 2 ]; then
     if [ "$status" = completed ] && [ $(( now - $(iso_epoch "$updated") )) -gt $(( STALE_MINUTES * 60 )) ]; then
       st_set "$f" "done" 1; st_set "$f" skipped log-unavailable
+      board_touch
       log "$REPO_NAME 실행 $id-$attempt 잡 로그를 끝내 받지 못해 알리지 않음"
     else
       log "$REPO_NAME 실행 $id-$attempt 잡 로그 조회 실패. 다음 폴링에 다시 봄"
@@ -219,6 +221,7 @@ handle_run() { # <id> <attempt> <status> <conclusion> <actor> <started_at> <upda
   if [ "$rc" != 0 ]; then
     if [ "$status" = completed ]; then
       st_set "$f" "done" 1; st_set "$f" skipped no-env
+      board_touch
       log "$REPO_NAME 실행 $id-$attempt 환경을 로그에서 찾지 못해 알리지 않음"
     fi
     return 0
