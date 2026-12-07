@@ -5,7 +5,7 @@
 # 호출 전에 정해 두는 값
 #   REPO(owner/repo) REPO_NAME RUN_ID ENV_NAME TAG(없으면 빈 값) ACTOR FINISHED_AT(끝난 시각 epoch, post_finish 만) SLACK_TOKEN DRY_RUN log()
 #   config.sh 의 SLACK_CHANNEL WORKFLOW_FILE ENVIRONMENTS RELEASE_ENV TAG_WARN_ENVS TAG_SUFFIX_PATTERN ISSUE_BROWSE_URL GITHUB_EMOJI RUNNING_EMOJI
-#   DD_RUM_SERVICES DD_RUM_ENV DD_SITE
+#   DD_RUM_SERVICES DD_RUM_ENV DD_SITE CELEBRATE_ENV CELEBRATE_EMOJI
 
 COLOR_RUNNING="#ECB22E"
 COLOR_SUCCESS="#2EB67D"
@@ -226,7 +226,7 @@ post_finish() { # <결과 success|failure|cancelled> <소요 분> <실패 단계
   case "$result" in
     success)
       color="$COLOR_SUCCESS"
-      title="🟢 [$REPO_NAME] $ENV_NAME 배포 완료${minutes:+ (${minutes}분)}"
+      title="$(success_icon) [$REPO_NAME] $ENV_NAME 배포 완료${minutes:+ (${minutes}분)}"
       fields=$(jq -sc . <(field 배포자 "$actor") <(field 태그 "${TAG:--}"))
       dd_url=$(datadog_url)
       buttons=$(
@@ -268,6 +268,37 @@ post_finish() { # <결과 success|failure|cancelled> <소요 분> <실패 단계
   res=$(slack chat.postMessage "$payload") || { rm -f "$payload"; return 1; }
   rm -f "$payload"
   jq -r '.ts' <<< "$res"
+}
+
+# 성공 제목 아이콘. CELEBRATE_ENV(기본 prd)만 CELEBRATE_EMOJI(기본 tada, 한국어 Slack 에서 :짠:)로 축하하고 나머지는 🟢
+# qa 는 하루에도 여러 번 돌아 모든 성공에 붙이면 축하가 흔해짐
+success_icon() {
+  if [ -n "$CELEBRATE_ENV" ] && [ -n "$CELEBRATE_EMOJI" ] && [ "$ENV_NAME" = "$CELEBRATE_ENV" ]; then
+    printf ':%s:' "$CELEBRATE_EMOJI"
+  else
+    printf '🟢'
+  fi
+}
+
+# CELEBRATE_ENV 성공 메시지에 봇이 CELEBRATE_EMOJI 리액션을 먼저 달아 둠. 팀원이 한 번 눌러 축하에 참여하기 쉽게 함
+# 스코프 reactions:write 가 필요함. 이미 단 리액션(already_reacted)도 성공으로 봄
+add_celebrate_reaction() { # <ts>
+  local payload res
+  [ -n "$CELEBRATE_ENV" ] && [ -n "$CELEBRATE_EMOJI" ] && [ "$ENV_NAME" = "$CELEBRATE_ENV" ] || return 0
+  payload=$(mktemp)
+  jq -n --arg channel "$SLACK_CHANNEL" --arg ts "$1" --arg name "$CELEBRATE_EMOJI" \
+    '{channel: $channel, timestamp: $ts, name: $name}' > "$payload"
+  if [ "${DRY_RUN:-0}" = "1" ]; then
+    log "[dry-run] Slack reactions.add: $(jq -c . "$payload")"; rm -f "$payload"; return 0
+  fi
+  res=$(printf 'header = "Authorization: Bearer %s"\n' "$SLACK_TOKEN" \
+    | curl -sS -m 30 -K - -X POST "https://slack.com/api/reactions.add" \
+        -H 'Content-Type: application/json; charset=utf-8' --data-binary "@$payload")
+  rm -f "$payload"
+  case "$(jq -r 'if .ok then "ok" else .error end' <<< "$res" 2>/dev/null)" in
+    ok|already_reacted) return 0 ;;
+    *) log "Slack reactions.add 실패: $(jq -r '.error // "unknown"' <<< "$res" 2>/dev/null || echo "$res")"; return 1 ;;
+  esac
 }
 
 # 봇이 올린 메시지 삭제. 자기 메시지는 chat:write 만으로 지울 수 있음
