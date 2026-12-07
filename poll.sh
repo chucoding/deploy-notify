@@ -57,7 +57,7 @@ LOG_ENV_KEY="${LOG_ENV_KEY:-RAW_ENV}"
 GITHUB_EMOJI="${GITHUB_EMOJI:-}"
 # 배포중 아이콘. 비우면 notify.sh 가 🟡 를 씀
 RUNNING_EMOJI="${RUNNING_EMOJI:-}"
-# 이 환경 성공은 🟢 대신 이 이모지로 제목을 달고 같은 이모지 리액션을 붙임. 이름만(콜론 없이). 비우면 축하 없음
+# 이 환경 성공은 🟢 대신 이 이모지로 제목을 담. 이름만(콜론 없이). 비우면 축하 없음
 CELEBRATE_ENV="${CELEBRATE_ENV-prd}"
 CELEBRATE_EMOJI="${CELEBRATE_EMOJI-tada}"
 LOG_TAG_PREFIX="${LOG_TAG_PREFIX:-생성:}"
@@ -267,12 +267,6 @@ handle_run() { # <id> <attempt> <status> <conclusion> <actor> <started_at> <upda
     st_merge "$f" "$(jq -nc --arg ts "$new_ts" --arg run "$ts" '{ts: $ts, running_ts: $run, finished: "1"}')"
     ts="$new_ts"
     log "$REPO_NAME $ENV_NAME 결과 게시 ($result, $id-$attempt)"
-  fi
-
-  # 축하 리액션. 스코프가 없거나 실패해도 결과 알림에는 영향이 없으므로 한 번만 시도하고 넘어감
-  if [ "$result" = success ] && [ -z "$(st_get "$f" reacted)" ]; then
-    add_celebrate_reaction "$ts" || true
-    st_set "$f" reacted 1
   fi
 
   # 배포중 메시지 삭제. 실패하면 남은 단계는 진행하고 done 을 미뤄 다음 폴링에 다시 지움. 5번 실패하면 접음

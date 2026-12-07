@@ -43,8 +43,8 @@ GITHUB_EMOJI=":github:"
 # 등록하지 않았으면 비워 둠(비우면 🟡)
 RUNNING_EMOJI=":loading2:"
 
-# 이 환경 성공 메시지는 🟢 대신 이 이모지를 제목에 달고, 봇이 같은 이모지 리액션을 먼저 붙임
-# 이름만 적음(콜론 없이). tada 는 기본 이모지 🎉(한국어 Slack 에서 :짠:). 리액션에는 Slack 앱 스코프 reactions:write 가 필요함
+# 이 환경 성공 메시지는 🟢 대신 이 이모지를 제목에 담
+# 이름만 적음(콜론 없이). tada 는 기본 이모지 🎉(한국어 Slack 에서 :짠:)
 # 둘 중 하나를 비우면 축하 없이 🟢
 CELEBRATE_ENV="prd"
 CELEBRATE_EMOJI="tada"

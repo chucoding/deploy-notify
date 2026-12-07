@@ -13,8 +13,6 @@ oauth_config:
     bot:
       # chat.postMessage 로 게시, chat.delete 로 결과를 올린 뒤 배포중 메시지 삭제
       - chat:write
-      # reactions.add 로 prd 완료 메시지에 축하 리액션(CELEBRATE_EMOJI). 축하를 끄면 빼도 됨
-      - reactions:write
 settings:
   org_deploy_enabled: false
   socket_mode_enabled: false
