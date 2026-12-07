@@ -160,10 +160,10 @@ slack() { # <메서드> <payload 파일>
   printf '%s' "$res"
 }
 
-# 본문 메시지 payload. ts 가 있으면 chat.update 용(전체 교체라 블록 전부를 다시 보냄). 결과 메시지는 새로 게시하므로 지금은 빈 값으로만 부름
-message_payload() { # <ts> <color> <제목> <요약 mrkdwn> <fields JSON> <context> <경고 mrkdwn> <buttons JSON>
-  jq -n --arg channel "$SLACK_CHANNEL" --arg ts "$1" --arg color "$2" --arg title "$3" --arg summary "$4" \
-    --argjson fields "$5" --arg context "$6" --arg warn "$7" --argjson buttons "$8" '
+# 본문 메시지 payload (chat.postMessage 용). 결과도 고치지 않고 새로 게시하므로 ts 를 받지 않음
+message_payload() { # <color> <제목> <요약 mrkdwn> <fields JSON> <context> <경고 mrkdwn> <buttons JSON>
+  jq -n --arg channel "$SLACK_CHANNEL" --arg color "$1" --arg title "$2" --arg summary "$3" \
+    --argjson fields "$4" --arg context "$5" --arg warn "$6" --argjson buttons "$7" '
     def esc: gsub("&"; "&amp;") | gsub("<"; "&lt;") | gsub(">"; "&gt;");
     {
       channel: $channel,
@@ -179,7 +179,7 @@ message_payload() { # <ts> <color> <제목> <요약 mrkdwn> <fields JSON> <conte
           + (if ($buttons | length) > 0 then [{type: "actions", elements: $buttons}] else [] end)
         )
       }]
-    } + (if $ts != "" then {ts: $ts} else {} end)'
+    }'
 }
 
 # "배포중" 메시지 게시. 게시한 ts 를 출력
@@ -196,7 +196,7 @@ post_start() { # <시작 시각 HH:MM>
     } | jq -sc .
   )
   payload=$(mktemp)
-  message_payload "" "$COLOR_RUNNING" "${RUNNING_EMOJI:-🟡} [$REPO_NAME] $ENV_NAME 배포중" "" "$fields" \
+  message_payload "$COLOR_RUNNING" "${RUNNING_EMOJI:-🟡} [$REPO_NAME] $ENV_NAME 배포중" "" "$fields" \
     "${line:+$line · }시작 $1" "" "$buttons" > "$payload"
   res=$(slack chat.postMessage "$payload") || { rm -f "$payload"; return 1; }
   rm -f "$payload"
@@ -214,11 +214,11 @@ tag_warning() {
     ":warning: 이 $ENV_NAME 태그가 남아 있으면 같은 커밋의 ${next:-다음} 배포가 $ENV_NAME 확인을 통과해요. 다시 배포하기 전에 지워 주세요." "$TAG"
 }
 
-# 결과 메시지를 새로 게시. 게시한 ts 를 출력. "배포중" 메시지(첫 인자 ts)는 호출한 쪽이 delete_message 로 지움
+# 결과 메시지를 새로 게시. 게시한 ts 를 출력. "배포중" 메시지는 호출한 쪽이 delete_message 로 지움
 # chat.update 로 고치면 Slack 이 알림도 안 읽음 표시도 띄우지 않아 배포가 끝난 것을 모름
 # 새로 올리고 앞 메시지를 지우면 배포 한 건당 메시지 하나는 그대로이고, 메시지는 완료 시각 위치로 내려옴
-post_finish() { # <배포중 ts(쓰지 않음)> <결과 success|failure|cancelled> <소요 분> <실패 단계> <Release 주소>
-  local result="$2" minutes="$3" step="$4" release_url="$5"
+post_finish() { # <결과 success|failure|cancelled> <소요 분> <실패 단계> <Release 주소>
+  local result="$1" minutes="$2" step="$3" release_url="$4"
   local actor prev line title summary="" warn="" color fields buttons payload res next dd_url
   actor=$(user_name "$ACTOR")
   prev=$(prev_tag)
@@ -264,7 +264,7 @@ post_finish() { # <배포중 ts(쓰지 않음)> <결과 success|failure|cancelle
       ;;
   esac
   payload=$(mktemp)
-  message_payload "" "$color" "$title" "$summary" "$fields" "$line" "$warn" "$buttons" > "$payload"
+  message_payload "$color" "$title" "$summary" "$fields" "$line" "$warn" "$buttons" > "$payload"
   res=$(slack chat.postMessage "$payload") || { rm -f "$payload"; return 1; }
   rm -f "$payload"
   jq -r '.ts' <<< "$res"

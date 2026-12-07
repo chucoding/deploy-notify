@@ -128,6 +128,12 @@ st_set() { # <파일> <키> <값>
   tmp=$(mktemp)
   { [ -f "$1" ] && cat "$1" || echo '{}'; } | jq --arg k "$2" --arg v "$3" '.[$k] = $v' > "$tmp" && mv "$tmp" "$1"
 }
+# 여러 키를 한 번에 기록. 사이에 끊겨 일부 키만 남는 상태가 생기지 않게 파일을 한 번만 바꿈
+st_merge() { # <파일> <JSON 객체>
+  local tmp
+  tmp=$(mktemp)
+  { [ -f "$1" ] && cat "$1" || echo '{}'; } | jq --argjson o "$2" '. + $o' > "$tmp" && mv "$tmp" "$1"
+}
 
 job_log() { # <job id>
   gh api --allow-escape-sequences "repos/$REPO/actions/jobs/$1/logs" 2>/dev/null | sed -E 's/\x1b\[[0-9;]*m//g'
@@ -252,12 +258,11 @@ handle_run() { # <id> <attempt> <status> <conclusion> <actor> <started_at> <upda
 
   if [ -z "$(st_get "$f" finished)" ]; then
     local new_ts
-    new_ts=$(post_finish "$ts" "$result" "$minutes" "$step" "$release_url") || return 0
-    # 지울 배포중 ts 를 새 ts 와 함께 먼저 기록. 삭제가 끼어 있다 끊겨도 결과를 두 번 올리지 않음
-    [ -n "$ts" ] && st_set "$f" running_ts "$ts"
+    new_ts=$(post_finish "$result" "$minutes" "$step" "$release_url") || return 0
+    # 결과 ts, 지울 배포중 ts, finished 를 게시 직후 한 번에 기록. 삭제 단계가 실패하거나 끊겨도 결과를 다시 올리지 않음
+    # 게시 응답과 이 기록 사이(로컬 파일 쓰기 한 번)에 끊기는 경우만 남음. chat.update 처럼 같은 메시지를 고치는 방식이 아니라 막을 수 없음
+    st_merge "$f" "$(jq -nc --arg ts "$new_ts" --arg run "$ts" '{ts: $ts, running_ts: $run, finished: "1"}')"
     ts="$new_ts"
-    st_set "$f" ts "$ts"
-    st_set "$f" finished 1
     log "$REPO_NAME $ENV_NAME 결과 게시 ($result, $id-$attempt)"
   fi
 
