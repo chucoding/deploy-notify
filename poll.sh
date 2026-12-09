@@ -84,6 +84,10 @@ STATUS_BOARD_TITLE="${STATUS_BOARD_TITLE:-환경별 배포 현황}"
 # 그림을 올리려면 Slack 앱에 files:write 스코프가 있어야 함
 STATUS_BOARD_IMAGE="${STATUS_BOARD_IMAGE:-1}"
 BOARD_DAYS="${BOARD_DAYS:-7}"
+# 가로축을 (BOARD_DAYS - 1) 칸으로 나누므로 2 이상 정수만 받음
+case "$BOARD_DAYS" in ''|*[!0-9]*) BOARD_DAYS=7 ;; esac
+BOARD_DAYS=$((10#$BOARD_DAYS))   # 08 같은 앞자리 0 을 8진수로 읽지 않게 10진수로 맞춤
+[ "$BOARD_DAYS" -ge 2 ] || BOARD_DAYS=7
 BOARD_CHROME="${BOARD_CHROME:-/Applications/Google Chrome.app/Contents/MacOS/Google Chrome}"
 BOARD_RENDER_TIMEOUT="${BOARD_RENDER_TIMEOUT:-60}"
 # 핫픽스 판정 기준 브랜치. 태그 커밋이 이 브랜치에 없으면 hotfix 브랜치에서 찍은 태그로 봄

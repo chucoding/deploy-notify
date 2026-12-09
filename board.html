@@ -42,10 +42,12 @@ const OTHER_COLOR = ['#6b7280', '#0e7490', '#9333ea'];
 const ST_COLOR = { failure: '#e01e5a', cancelled: '#8a8a8e' };
 const HF = '#f08c00';
 // status.sh 의 board_height 와 맞춤
-const W = 1280, TOP = 16, FLAG_H = 24, MAIN_H = FLAG_H * 3 + 44, BRANCH_H = 40 + FLAG_H * 3 + 4, AXIS_H = 44;
-
 const B = window.BOARD;
-const DAYS = B.days || 7;
+// 깃발 줄 수는 환경 수(최소 3). status.sh 의 board_rows 가 넘김
+const ROWS = Math.max(3, B.rows || 3);
+const W = 1280, TOP = 16, FLAG_H = 24, MAIN_H = FLAG_H * ROWS + 44, BRANCH_H = 40 + FLAG_H * ROWS + 4, AXIS_H = 44;
+// 가로축을 DAYS - 1 칸으로 나누므로 2 미만이면 좌표가 NaN 이 됨
+const DAYS = Math.max(2, B.days || 7);
 const envs = [...new Set(B.apps.flatMap(a => [...a.line, ...a.prev, ...a.branches.flatMap(b => b.tags)].map(t => t.e)))];
 const order = e => ['qa', 'stg', 'prd'].includes(e) ? ['qa', 'stg', 'prd'].indexOf(e) : 10 + envs.indexOf(e);
 const envColor = e => ENV_COLOR[e] || OTHER_COLOR[envs.indexOf(e) % OTHER_COLOR.length];
@@ -106,7 +108,7 @@ function draw() {
 
   let y = TOP;
   B.apps.forEach((a, i) => {
-    const ly = y + FLAG_H * 3 + 18;
+    const ly = y + FLAG_H * ROWS + 18;
     s += `<text x="20" y="${ly + 6}" font-size="18" font-weight="700" fill="#1d1c1d">${esc(a.name)}</text>`;
     s += `<line x1="${lineStart}" x2="${W - 20}" y1="${ly}" y2="${ly}" stroke="#c9ccd3" stroke-width="3" stroke-linecap="round"/>`;
 

@@ -17,6 +17,8 @@
 #   STATUS_BOARD_IMAGE BOARD_DAYS BOARD_CHROME BOARD_RENDER_TIMEOUT BOARD_MAIN_BRANCH
 
 COLOR_BOARD="#1264A3"
+# 핫픽스 판정 조회를 태그마다 몇 번까지 다시 할지. 넘으면 그 태그는 main 태그로 그림
+BOARD_HOTFIX_TRIES=5
 # 배포중 표시를 믿는 시간(초). 결과를 끝내 처리하지 못한 실행이 현황판에 배포중으로 영영 남지 않게 함
 BOARD_RUNNING_TTL=21600
 
@@ -203,6 +205,7 @@ latest_in() { # <repo_tags 출력> <환경>
 # {hf, base(분기한 커밋), base_date(그 커밋 날짜 YYYYMMDD), label(브랜치 이름)} 출력. 조회 실패면 1
 # hotfix 브랜치를 main 에 머지하면 그 뒤로는 판정이 사라지므로 board_sync 가 결과를 기록에 남겨 다시 묻지 않음
 # 브랜치 이름은 태그에 없어 그 커밋을 끝으로 둔 hotfix/* 브랜치에서 찾음(배포 워크플로가 main 과 hotfix/* 만 받음). 브랜치가 지워졌거나 더 나아갔으면 빈 값
+# 결과는 기록에 남아 다시 묻지 않으므로 브랜치 조회가 실패하면 빈 이름으로 굳히지 않고 판정 전체를 실패로 돌림
 hotfix_info() { # <owner/repo> <태그> <커밋 sha>
   local row ahead base at label
   row=$(ghq "repos/$1/compare/$BOARD_MAIN_BRANCH...$2" \
@@ -211,7 +214,7 @@ hotfix_info() { # <owner/repo> <태그> <커밋 sha>
   case "$ahead" in ''|*[!0-9]*) return 1 ;; esac
   if [ "$ahead" = 0 ]; then echo '{"hf":false}'; return 0; fi
   label=$(ghq "repos/$1/commits/$3/branches-where-head" \
-    --jq '[.[].name | select(startswith("hotfix/"))][0] // ""') || label=""
+    --jq '[.[].name | select(startswith("hotfix/"))][0] // ""') || return 1
   TZ=Asia/Seoul jq -nc --arg base "$base" --arg at "$at" --arg label "$label" \
     '{hf: true, base: $base, base_date: ($at | fromdateiso8601 | strflocaltime("%Y%m%d")), label: $label}'
 }
@@ -224,8 +227,9 @@ board_app() { # <owner/repo> <태그 JSON 배열> <기록 JSON> <환경별 최�
     --arg today "$6" --argjson days "$BOARD_DAYS" --argjson envs "$(printf '%s\n' "${ENVIRONMENTS[@]}" | jq -R . | jq -sc .)" \
     --argjson now "$(date +%s)" --argjson ttl "$BOARD_RUNNING_TTL" --arg running "${RUNNING_EMOJI:-🟡}" '
     def esc: gsub("&"; "&amp;") | gsub("<"; "&lt;") | gsub(">"; "&gt;");
-    def ymd: strptime("%Y%m%d") | mktime;
-    def ago($date): ((($today | ymd) - ($date | ymd)) / 86400 | floor);
+    # 20261399 같은 날짜가 아닌 숫자는 null 로 두고 그리지 않음. 태그 하나 때문에 현황판 전체가 멈추지 않게 함
+    def ymd: try (strptime("%Y%m%d") | mktime) catch null;
+    def ago($date): ($date | ymd) as $t | if $t == null then null else ((($today | ymd) - $t) / 86400 | floor) end;
     def active: .running and ($now - (.running.since // 0)) < $ttl;
     def parse: . as $x | ($x.t | capture("^(?<e>.+)-(?<date>[0-9]{8})-(?<n>[0-9]+)$")) as $c
       | $x + {e: $c.e, date: $c.date, n: ($c.n | tonumber)};
@@ -234,7 +238,7 @@ board_app() { # <owner/repo> <태그 JSON 배열> <기록 JSON> <환경별 최�
     def flag: {e, d, n, st, t};
     def short: if (.t // "") != "" then "`" + (.t | esc) + "`" else .e end;
 
-    [$tags[] | parse | select(.e as $e | any($envs[]; . == $e)) | .d = ago(.date) | select(.d >= 0 and .d < $days)
+    [$tags[] | parse | select(.e as $e | any($envs[]; . == $e)) | .d = ago(.date) | select(.d != null and .d >= 0 and .d < $days)
       | . as $t | ($recs[$t.e] // {}) as $r
       | if ($r | active) and $r.running.tag == $t.t then .st = "running"
         elif $r.failed.tag == $t.t then .st = $r.failed.result else . end
@@ -250,7 +254,7 @@ board_app() { # <owner/repo> <태그 JSON 배열> <기록 JSON> <환경별 최�
         branches: ($win | map(select(.hf.hf)) | group_by(.hf.base) | map(. as $g | {
           # 분기한 커밋에 찍힌 태그가 기간 안에 있으면 그 점에서, 없으면 커밋 날짜에서, 그것도 기간 밖이면 줄 왼쪽 끝에서 갈라짐
           from: (([$win[] | select(.sha == $g[0].hf.base) | .d] | max)
-                 // (ago($g[0].hf.base_date) | if . >= 0 and . < $days then . else null end)),
+                 // (ago($g[0].hf.base_date) | if . != null and . >= 0 and . < $days then . else null end)),
           label: (([$g[] | .hf.label | select(. != "")] | last) // "hotfix"),
           tags: ($g | dedupe | map(flag))
         })),
@@ -266,9 +270,15 @@ board_app() { # <owner/repo> <태그 JSON 배열> <기록 JSON> <환경별 최�
         + [.branches[] | ":fire: *\($name | esc)* `\(.label | esc)`에서 \(.tags | sort_by(-.d) | map(short) | join(", "))"])'
 }
 
-# board.html 의 높이 식과 맞춤. 앱마다 본줄 116, 핫픽스 브랜치마다 116 을 더함
+# 점 하나에 쌓을 수 있는 깃발 줄 수. 환경 수만큼이되 최소 3
+board_rows() {
+  local n=${#ENVIRONMENTS[@]}
+  echo $(( n > 3 ? n : 3 ))
+}
+
+# board.html 의 높이 식과 맞춤. 앱마다 본줄, 핫픽스 브랜치마다 같은 높이(깃발 줄 수 × 24 + 44)를 더함
 board_height() { # <앱 JSON 배열>
-  jq -r '16 + (map(116 + (.branches | length) * 116) | add // 0) + 44' <<< "$1"
+  jq -r --argjson h "$(( $(board_rows) * 24 + 44 ))" '16 + (map($h + (.branches | length) * $h) | add // 0) + 44' <<< "$1"
 }
 
 # board.html 로 현황판 PNG 를 만듦. Chrome 이 없거나 실패, 시간 초과면 1
@@ -285,8 +295,14 @@ board_render() { # <앱 JSON 배열> <오늘 YYYYMMDD> <png 경로>
     log "현황판 그리기 틀($ROOT/board.html)이 없어 글로 그림"
     return 1
   fi
-  jq -nc --argjson apps "$1" --arg today "$2" --argjson days "$BOARD_DAYS" \
-    '"window.BOARD = " + ({today: $today, days: $days, apps: $apps} | tojson) + ";"' -r > "$dir/data.js"
+  # data.js 가 없으면 board.html 이 예시 데이터를 그리므로 만들지 못하면 그리지 않음
+  if ! jq -nc --argjson apps "$1" --arg today "$2" --argjson days "$BOARD_DAYS" --argjson rows "$(board_rows)" \
+       '"window.BOARD = " + ({today: $today, days: $days, rows: $rows, apps: $apps} | tojson) + ";"' -r > "$dir/data.js" \
+     || [ ! -s "$dir/data.js" ]; then
+    rm -rf "$dir"
+    log "현황판 그림 데이터를 쓰지 못해 글로 그림"
+    return 1
+  fi
   rm -f "$3"
   run_timeout "$BOARD_RENDER_TIMEOUT" "$BOARD_CHROME" --headless=new --disable-gpu --hide-scrollbars \
     --no-first-run --no-default-browser-check --force-device-scale-factor=2 --user-data-dir="$dir/profile" \
@@ -313,9 +329,24 @@ slack_form() { # <메서드> [curl 인자...]
   if [ "$(jq -r '.ok' <<< "$res" 2>/dev/null)" != true ]; then
     SLACK_ERROR=$(jq -r '.error // "unknown"' <<< "$res" 2>/dev/null || echo unknown)
     log "Slack $1 실패: $SLACK_ERROR"
+    board_upload_err "$SLACK_ERROR"
     return 1
   fi
   printf '%s' "$res"
+}
+
+# 연결 실패(빈 코드)나 Slack 쪽 일시 오류면 0. 이때는 글로 내리지 않고 다음 폴링에 그림으로 다시 그림
+board_transient() { # <Slack 오류 코드>
+  case "$1" in
+    ''|unknown|ratelimited|internal_error|fatal_error|service_unavailable|request_timeout) return 0 ;;
+  esac
+  return 1
+}
+
+# 서브셸로 부르는 board_upload 와 그 안의 slack_form 이 오류 코드를 BOARD_ERR_FILE 에 남김
+board_upload_err() { # <Slack 오류 코드>
+  [ -n "${BOARD_ERR_FILE:-}" ] && printf '%s' "$1" > "$BOARD_ERR_FILE"
+  return 0
 }
 
 # PNG 를 채널에 공유하지 않고 올려 파일 id 를 출력. 메시지의 image 블록(slack_file)이 이 id 로 그림을 가리킴
@@ -329,10 +360,12 @@ board_upload() { # <png 경로>
   [ -n "$id" ] || return 1
   if [ "${DRY_RUN:-0}" != "1" ] && ! curl -sS -f -m 60 -o /dev/null -F "file=@$1" "$url"; then
     log "현황판 이미지 업로드 실패"
+    board_upload_err ""
     return 1
   fi
   slack_form files.completeUploadExternal \
-    --data-urlencode "files=$(jq -nc --arg id "$id" --arg t "$STATUS_BOARD_TITLE" '[{id: $id, title: $t}]')" > /dev/null || return 1
+    --data-urlencode "files=$(jq -nc --arg id "$id" --arg t "$STATUS_BOARD_TITLE" '[{id: $id, title: $t}]')" > /dev/null \
+    || return 1
   printf '%s' "$id"
 }
 
@@ -368,11 +401,16 @@ board_sync() {
   [ "$STATUS_BOARD" = 1 ] || return 0
   local f r e i n tsv tag rec ahead next nbase nrec fields sections='[]' payload res ts check="" last=""
   local today image="$STATUS_BOARD_IMAGE" hf apps='[]' notes=() tjson recs latest name t sha info app png file="" old_file
+  local retry=0 envs_json recovered="" err
   f=$(board_file)
   if [ ! -f "$f" ] || ! jq -e 'type == "object"' "$f" > /dev/null 2>&1; then
     # 기록이 깨지면 dirty 판정도 못 해 현황판이 조용히 멈춤. 메시지 ts 를 잃으므로 새로 올리고 다시 고정해야 함
-    [ -f "$f" ] && log "현황판 기록($f)이 깨져 새로 만듦. 새 현황판이 올라가면 채널에 다시 고정해 주세요"
-    echo '{"dirty": true}' > "$f"
+    # 지난 그림 파일 id 는 글자로 찾아 남겨, 다음 갱신이 그 그림을 지우게 함
+    if [ -f "$f" ]; then
+      log "현황판 기록($f)이 깨져 새로 만듦. 새 현황판이 올라가면 채널에 다시 고정해 주세요"
+      recovered=$(grep -oE '"file"[[:space:]]*:[[:space:]]*"F[A-Z0-9]+"' "$f" | grep -oE 'F[A-Z0-9]+' | tail -1 || true)
+    fi
+    jq -n --arg file "$recovered" '{dirty: true} + (if $file != "" then {file: $file} else {} end)' > "$f"
   fi
   # 결과를 끝내 처리하지 못한 실행의 배포중 표시는 BOARD_RUNNING_TTL 이 지나면 지우고 다시 그림
   if jq -e --argjson now "$(date +%s)" --argjson ttl "$BOARD_RUNNING_TTL" \
@@ -387,6 +425,7 @@ board_sync() {
   n=${#ENVIRONMENTS[@]}
   if [ "$n" -ge 2 ]; then check="${ENVIRONMENTS[$((n - 2))]}"; last="${ENVIRONMENTS[$((n - 1))]}"; fi
   hf=$(jq -c '.hotfix // {}' "$f")
+  envs_json=$(printf '%s\n' "${ENVIRONMENTS[@]}" | jq -R . | jq -sc .)
 
   for r in "${REPOS[@]}"; do
     fields='[]'
@@ -430,12 +469,22 @@ board_sync() {
       if info=$(hotfix_info "$r" "$t" "$sha"); then
         hf=$(jq -c --arg r "$r" --arg t "$t" --argjson i "$info" '.[$r][$t] = $i' <<< "$hf")
       else
-        log "$r $t 핫픽스 판정 조회 실패. 다음에 다시 봄"
+        # 실패 횟수를 남겨 BOARD_HOTFIX_TRIES 번까지만 다시 그림. 계속 실패하면 main 태그로 둠
+        hf=$(jq -c --arg r "$r" --arg t "$t" '.[$r][$t] = {fail: ((.[$r][$t].fail // 0) + 1)}' <<< "$hf")
+        if [ "$(jq -r --arg r "$r" --arg t "$t" '.[$r][$t].fail' <<< "$hf")" -lt "$BOARD_HOTFIX_TRIES" ]; then
+          log "$r $t 핫픽스 판정 조회 실패. 다음 폴링에 다시 그림"
+          retry=1
+        else
+          log "$r $t 핫픽스 판정 조회가 ${BOARD_HOTFIX_TRIES}번 실패해 main 태그로 둠"
+        fi
       fi
-    done < <(jq -r --argjson hf "$hf" --arg r "$r" --arg today "$today" --argjson days "$BOARD_DAYS" '
-        def ymd: strptime("%Y%m%d") | mktime;
-        .[] | select(($hf[$r] // {})[.t] == null)
-        | select((.t | capture("-(?<d>[0-9]{8})-[0-9]+$").d) as $d | ((($today | ymd) - ($d | ymd)) / 86400) < $days)
+    done < <(jq -r --argjson hf "$hf" --arg r "$r" --arg today "$today" --argjson days "$BOARD_DAYS" --argjson envs "$envs_json" --argjson tries "$BOARD_HOTFIX_TRIES" '
+        def ymd: try (strptime("%Y%m%d") | mktime) catch null;
+        .[] | select((($hf[$r] // {})[.t]) as $c | $c == null or (($c.fail // $tries) < $tries))
+        | (.t | capture("^(?<e>.+)-(?<d>[0-9]{8})-[0-9]+$")) as $c
+        | select(any($envs[]; . == $c.e))
+        | ($c.d | ymd) as $at | select($at != null)
+        | select(((($today | ymd) - $at) / 86400) as $ago | $ago >= 0 and $ago < $days)
         | [.t, .sha] | @tsv' <<< "$tjson")
     recs=$(jq -c --arg r "$r" '.apps[$r] // {}' "$f")
     latest='{}'
@@ -451,11 +500,31 @@ board_sync() {
     apps=$(jq -c --argjson a "$app" '. + [$a | del(.notes)]' <<< "$apps")
   done
 
+  # 핫픽스 판정은 게시 결과와 무관하게 바로 남김. 게시가 실패해 일찍 끝나도 폴링마다 compare 를 다시 부르지 않게 함
+  # board_edit 는 dirty 를 켜므로 쓰지 않고 직접 기록. 그리는 기간의 두 배(최소 14일) 안 태그만 남김
+  res=$(mktemp)
+  jq --arg today "$today" --argjson hf "$hf" --argjson keep "$(( BOARD_DAYS * 2 > 14 ? BOARD_DAYS * 2 : 14 ))" '
+    def ymd: try (strptime("%Y%m%d") | mktime) catch null;
+    .hotfix = ($hf | map_values(with_entries(select(
+        ((.key | capture("-(?<d>[0-9]{8})-[0-9]+$").d) // "" | ymd) as $at
+        | $at != null and (($today | ymd) - $at) / 86400 < $keep))))' \
+    "$f" > "$res" && mv "$res" "$f" || rm -f "$res"
   ts=$(jq -r '.ts // ""' "$f")
   old_file=$(jq -r '.file // ""' "$f")
   png="$STATE_ROOT/board.png"
   payload=$(mktemp)
-  if [ "$image" = 1 ] && board_render "$apps" "$today" "$png" && file=$(board_upload "$png"); then
+  if [ "$image" = 1 ] && board_render "$apps" "$today" "$png"; then
+    # 업로드가 연결 실패나 일시 오류로 막히면 글로 내리지 않고 다음 폴링에 다시 그림
+    # 서브셸이라 SLACK_ERROR 가 남지 않아 오류 코드는 파일로 받음
+    if ! file=$(BOARD_ERR_FILE="$png.err" board_upload "$png"); then
+      err=$(cat "$png.err" 2>/dev/null || true)
+      rm -f "$png.err"
+      if board_transient "$err"; then rm -f "$payload"; return 0; fi
+      file=""
+    fi
+    rm -f "$png.err"
+  fi
+  if [ -n "$file" ]; then
     [ "${#notes[@]}" -gt 0 ] || notes=(":large_green_circle: 배포중이거나 실패한 배포 없음")
     jq -n --arg channel "$SLACK_CHANNEL" --arg ts "$ts" --arg title "$STATUS_BOARD_TITLE" --arg clock "$(board_clock)" \
       --arg notes "$(printf '%s\n' "${notes[@]}")" --arg file "$file" --argjson days "$BOARD_DAYS" '
@@ -468,11 +537,18 @@ board_sync() {
         ],
         attachments: []
       } + (if $ts != "" then {ts: $ts} else {} end)' > "$payload"
-    # 그림 메시지가 거절되면 올린 파일을 지우고 글 현황판으로 다시 보냄. 그대로 두면 폴링마다 렌더와 업로드를 되풀이함
+    # Slack 이 그림 메시지를 거절하면 올린 파일을 지우고 글 현황판으로 다시 보냄. 그대로 두면 폴링마다 렌더와 업로드를 되풀이함
+    # 연결 실패나 일시 오류면 글로 내리지 않고 다음 폴링에 그림으로 다시 그림
     if ! board_send "$payload" "$ts"; then
+      # board_delete_file 이 SLACK_ERROR 를 덮어쓰므로 먼저 받아 둠
+      err="${SLACK_ERROR:-}"
       board_delete_file "$file"
       file=""
-      log "현황판 그림 메시지를 보내지 못해(${SLACK_ERROR:-unknown}) 글로 그림"
+      if board_transient "$err"; then
+        rm -f "$payload"
+        return 0
+      fi
+      log "현황판 그림 메시지를 보내지 못해(${err:-unknown}) 글로 그림"
       board_text_payload "$ts" "$sections" "$old_file" > "$payload"
       if ! board_send "$payload" "$ts"; then rm -f "$payload"; return 0; fi
     fi
@@ -482,15 +558,11 @@ board_sync() {
   fi
   rm -f "$payload"
   [ "$old_file" != "$file" ] && board_delete_file "$old_file"
-  # board_edit 는 dirty 를 켜므로 쓰지 않고 직접 기록. 핫픽스 판정은 그리는 기간의 두 배(최소 14일) 안 태그만 남김
+  # 핫픽스 판정 조회가 실패했으면 dirty 를 남겨 다음 폴링에 다시 묻고 그림
   res=$(mktemp)
-  jq --arg ts "$BOARD_TS" --arg today "$today" --arg file "$file" --argjson hf "$hf" \
-    --argjson keep "$(( BOARD_DAYS * 2 > 14 ? BOARD_DAYS * 2 : 14 ))" '
-    def ymd: strptime("%Y%m%d") | mktime;
-    .ts = $ts | .dirty = false | .drawn_day = $today
-    | (if $file != "" then .file = $file else del(.file) end)
-    | .hotfix = ($hf | map_values(with_entries(select(
-        (.key | capture("-(?<d>[0-9]{8})-[0-9]+$").d) as $d | (($today | ymd) - ($d | ymd)) / 86400 < $keep))))' \
+  jq --arg ts "$BOARD_TS" --arg today "$today" --arg file "$file" --argjson retry "$retry" '
+    .ts = $ts | .dirty = ($retry == 1) | .drawn_day = $today
+    | (if $file != "" then .file = $file else del(.file) end)' \
     "$f" > "$res" && mv "$res" "$f"
 }
 
