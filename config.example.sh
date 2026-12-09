@@ -73,6 +73,13 @@ DD_SITE="datadoghq.com"
 # 처음 올라간 현황판은 채널에서 직접 고정해 둠
 STATUS_BOARD="1"
 STATUS_BOARD_TITLE="환경별 배포 현황"
+# 현황판을 최근 BOARD_DAYS 일 태그 그림으로 올림. 앱마다 한 줄에 배포한 날짜의 점과 환경 태그 깃발을 그림
+# hotfix 브랜치에서 찍은 태그(BOARD_MAIN_BRANCH 에 없는 커밋의 태그)는 갈라져 나온 주황 줄에 그림
+# Google Chrome 과 Slack 앱의 files:write 스코프가 필요함. 0 이거나 그림을 만들거나 올리지 못하면 글 현황판
+STATUS_BOARD_IMAGE="1"
+BOARD_DAYS="7"
+BOARD_CHROME="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+BOARD_MAIN_BRANCH="main"
 
 # 처음 본 실행이 이 시간(분)보다 전에 끝났으면 알리지 않음. 맥이 꺼져 있던 동안 끝난 배포가 한꺼번에 올라오지 않게 함
 STALE_MINUTES="${STALE_MINUTES:-15}"

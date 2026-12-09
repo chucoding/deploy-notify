@@ -1,0 +1,147 @@
+<!doctype html>
+<!--
+  채널 현황판 이미지의 그리기 틀. status.sh 의 board_render 가 이 파일과 data.js(window.BOARD)를 임시 폴더에 두고
+  headless Chrome 으로 스크린샷을 찍음. 이 파일만 브라우저로 열면 예시 데이터로 그려 모양을 볼 수 있음
+
+  앱마다 가로줄 하나. 배포가 있던 날짜에 점을 찍고 그날 찍힌 환경 태그를 깃발로 붙임. 최근 7일만
+  환경 사이를 선으로 잇지 않음. 배포는 태그 방식이라 선으로 이으면 머지처럼 보이기 때문
+  핫픽스 태그만 분기한 커밋에서 갈라져 나온 주황 줄에 붙임. 실제 hotfix 브랜치이므로 갈라지는 선은 그림. main 으로 합치는 선은 그리지 않음
+  지금 태그가 7일보다 오래된 환경은 줄 왼쪽 끝의 흐린 "이전" 점에 붙임
+
+  높이는 status.sh 의 board_height 와 같은 식이어야 함(스크린샷 창 크기를 미리 정해야 해서)
+-->
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; padding: 0; background: #fff; }
+  svg { display: block; }
+</style>
+</head>
+<body>
+<div id="out"></div>
+<script src="data.js" onerror="void 0"></script>
+<script>
+// 예시 데이터. data.js 가 없을 때(이 파일을 직접 열 때)만 씀
+window.BOARD = window.BOARD || {
+  today: '20261208', days: 7,
+  apps: [
+    { name: 'hd-cloud-client', prev: [], branches: [], line: [
+      {e:'qa',d:6,n:2},{e:'stg',d:5,n:1},{e:'prd',d:4,n:1},{e:'qa',d:2,n:1},{e:'stg',d:1,n:1},
+      {e:'qa',d:0,n:4},{e:'stg',d:0,n:2},{e:'prd',d:0,n:3,st:'running'}] },
+    { name: 'hd-cloud-admin', prev: [{e:'qa',n:1,date:'11/26'}], branches: [], line: [
+      {e:'stg',d:6,n:1},{e:'prd',d:6,n:1},{e:'prd',d:0,n:2,st:'failure'}] },
+    { name: 'hd-cloud-print', prev: [], line: [
+      {e:'stg',d:5,n:1},{e:'prd',d:5,n:1},{e:'qa',d:4,n:1},{e:'qa',d:0,n:2}],
+      branches: [{ from: 5, label: 'hotfix/HDIT-1234', tags: [{e:'stg',d:2,n:2},{e:'prd',d:1,n:2}] }] },
+  ],
+};
+
+const ENV_COLOR = { qa: '#8b7cf0', stg: '#3d7fd6', prd: '#1f9d63' };
+const OTHER_COLOR = ['#6b7280', '#0e7490', '#9333ea'];
+const ST_COLOR = { failure: '#e01e5a', cancelled: '#8a8a8e' };
+const HF = '#f08c00';
+// status.sh 의 board_height 와 맞춤
+const W = 1280, TOP = 16, FLAG_H = 24, MAIN_H = FLAG_H * 3 + 44, BRANCH_H = 40 + FLAG_H * 3 + 4, AXIS_H = 44;
+
+const B = window.BOARD;
+const DAYS = B.days || 7;
+const envs = [...new Set(B.apps.flatMap(a => [...a.line, ...a.prev, ...a.branches.flatMap(b => b.tags)].map(t => t.e)))];
+const order = e => ['qa', 'stg', 'prd'].includes(e) ? ['qa', 'stg', 'prd'].indexOf(e) : 10 + envs.indexOf(e);
+const envColor = e => ENV_COLOR[e] || OTHER_COLOR[envs.indexOf(e) % OTHER_COLOR.length];
+const esc = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+const todayDate = new Date(+B.today.slice(0, 4), +B.today.slice(4, 6) - 1, +B.today.slice(6, 8));
+const day = d => { const x = new Date(todayDate); x.setDate(x.getDate() - d); return x; };
+const md = d => `${day(d).getMonth() + 1}/${String(day(d).getDate()).padStart(2, '0')}`;
+const wk = d => '일월화수목금토'[day(d).getDay()];
+const num = n => n == null ? '' : ` #${String(n).padStart(2, '0')}`;
+// 글자 폭 어림. 한글은 영문의 두 배 가까이
+const textW = (s, px) => [...s].reduce((w, c) => w + (c.charCodeAt(0) > 0x2e80 ? px : px * 0.62), 0);
+
+// loading2 를 닮은 점 8개 원형 스피너. PNG 라 돌지 않으므로 진하기로 방향만 보임
+function spinner(cx, cy) {
+  let g = '';
+  for (let k = 0; k < 8; k++) {
+    const a = (k / 8) * Math.PI * 2 - Math.PI / 2;
+    g += `<circle cx="${(cx + Math.cos(a) * 8.5).toFixed(1)}" cy="${(cy + Math.sin(a) * 8.5).toFixed(1)}" r="2.6" fill="#5b6170" opacity="${(0.15 + 0.85 * k / 7).toFixed(2)}"/>`;
+  }
+  return g;
+}
+const flame = (x, y) => `<path d="M${x} ${y - 7} c3.2 3 5.2 5.2 5.2 8.2 a5.2 5.2 0 0 1 -10.4 0 c0 -2 1 -3.2 2 -4.2 c0 2 1 3 2 3 c0 -2 0 -4 1.2 -7z" fill="#ffd43b"/>`;
+
+// 점 하나에 붙는 깃발 묶음. dir -1 은 위로, 1 은 아래로 쌓음. 점에 가장 가까운 쪽이 마지막 환경(prd)
+function flags(cx, y, ts, dir, opt = {}) {
+  let g = '';
+  const ordered = [...ts].sort((p, q) => order(q.e) - order(p.e));
+  const y0 = y + dir * 14, yEnd = y0 + dir * (ordered.length - 1) * FLAG_H;
+  g += `<line x1="${cx}" x2="${cx + 10}" y1="${y}" y2="${y0}" stroke="#9aa0aa" stroke-width="2"/>`;
+  if (ordered.length > 1) g += `<line x1="${cx + 10}" x2="${cx + 10}" y1="${y0}" y2="${yEnd}" stroke="#9aa0aa" stroke-width="2"/>`;
+  ordered.forEach((t, k) => {
+    const fy = y0 + dir * k * FLAG_H;
+    const label = `${t.e}${num(t.n)}` + (t.st === 'failure' ? ' 실패' : t.st === 'cancelled' ? ' 취소' : '') + (t.date ? ` · ${t.date}` : '');
+    const icon = opt.hotfix ? 16 : 0;
+    const w = textW(label, 13) + 16 + icon;
+    g += `<line x1="${cx + 10}" x2="${cx + 16}" y1="${fy}" y2="${fy}" stroke="#9aa0aa" stroke-width="2"/>`;
+    g += `<rect x="${cx + 16}" y="${fy - 10}" width="${w.toFixed(1)}" height="20" rx="4" fill="${ST_COLOR[t.st] || envColor(t.e)}"/>`;
+    if (opt.hotfix) g += flame(cx + 27, fy);
+    g += `<text x="${(cx + 16 + icon + (w - icon) / 2).toFixed(1)}" y="${fy + 4.5}" font-size="13" font-weight="700" fill="#fff" text-anchor="middle">${esc(label)}</text>`;
+    if (t.st === 'running') g += spinner(cx + 16 + w + 16, fy);
+  });
+  return g;
+}
+const node = (cx, y, stroke, fill = '#fff') => `<circle cx="${cx}" cy="${y}" r="7" fill="${fill}" stroke="${stroke}" stroke-width="3"/>`;
+function byDay(tags) { const m = new Map(); for (const t of tags) { if (!m.has(t.d)) m.set(t.d, []); m.get(t.d).push(t); } return m; }
+
+function draw() {
+  const nameEnd = 20 + Math.max(...B.apps.map(a => textW(a.name, 18)));
+  const hasPrev = B.apps.some(a => a.prev.length);
+  // 이전 점의 깃발("qa #01 · 11/26")이 첫날 깃발과 겹치지 않을 만큼 띄움
+  const prevX = nameEnd + 40;
+  const L = hasPrev ? prevX + 170 : nameEnd + 60, R = 170;
+  const x = d => L + (W - L - R) * (DAYS - 1 - d) / (DAYS - 1);
+  const lineStart = (hasPrev ? prevX : L) - 24;
+  const blocks = B.apps.map(a => MAIN_H + a.branches.length * BRANCH_H);
+  const H = TOP + blocks.reduce((p, q) => p + q, 0) + AXIS_H;
+  let s = `<svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" xmlns="http://www.w3.org/2000/svg" font-family="-apple-system,'Apple SD Gothic Neo',sans-serif"><rect width="${W}" height="${H}" fill="#fff"/>`;
+
+  let y = TOP;
+  B.apps.forEach((a, i) => {
+    const ly = y + FLAG_H * 3 + 18;
+    s += `<text x="20" y="${ly + 6}" font-size="18" font-weight="700" fill="#1d1c1d">${esc(a.name)}</text>`;
+    s += `<line x1="${lineStart}" x2="${W - 20}" y1="${ly}" y2="${ly}" stroke="#c9ccd3" stroke-width="3" stroke-linecap="round"/>`;
+
+    a.branches.forEach((b, k) => {
+      const hy = ly + 40 + k * BRANCH_H;
+      // 7일 안에서 분기한 커밋을 못 찾으면 줄 왼쪽 끝에서 갈라짐
+      const fx = b.from == null ? lineStart + 12 : x(b.from);
+      const lastX = Math.max(...b.tags.map(t => x(t.d)));
+      s += `<path d="M${fx} ${ly} C ${fx} ${hy}, ${fx} ${hy}, ${fx + 34} ${hy} L ${Math.max(lastX + 40, fx + 60)} ${hy}" fill="none" stroke="${HF}" stroke-width="3" stroke-linecap="round"/>`;
+      s += `<line x1="${Math.max(lastX + 40, fx + 60)}" x2="${Math.max(lastX + 70, fx + 90)}" y1="${hy}" y2="${hy}" stroke="${HF}" stroke-width="3" stroke-dasharray="3 5" stroke-linecap="round"/>`;
+      s += `<text x="${fx + 40}" y="${hy - 8}" font-size="12" font-weight="700" fill="${HF}">${esc(b.label)}</text>`;
+    });
+
+    if (a.prev.length) {
+      s += `<g opacity="0.45">${flags(prevX, ly, a.prev, -1)}${node(prevX, ly, '#5b6170')}</g>`;
+    }
+    for (const [d, ts] of byDay(a.line)) s += flags(x(d), ly, ts, -1);
+    for (const d of byDay(a.line).keys()) s += node(x(d), ly, '#5b6170');
+    a.branches.forEach((b, k) => {
+      const hy = ly + 40 + k * BRANCH_H;
+      for (const [d, ts] of byDay(b.tags)) s += flags(x(d), hy, ts, 1, { hotfix: true }) + node(x(d), hy, HF);
+    });
+
+    y += blocks[i];
+    if (i < B.apps.length - 1) s += `<line x1="16" x2="${W - 16}" y1="${y - 4}" y2="${y - 4}" stroke="#eeeef1"/>`;
+  });
+
+  const ay = H - 18;
+  if (hasPrev) s += `<text x="${prevX}" y="${ay}" font-size="14" fill="#8a8a8e" text-anchor="middle">이전</text>`;
+  for (let d = DAYS - 1; d >= 0; d--) {
+    s += `<text x="${x(d)}" y="${ay}" font-size="14" fill="${d === 0 ? '#1264A3' : '#8a8a8e'}" font-weight="${d === 0 ? 700 : 400}" text-anchor="middle">${d === 0 ? '오늘' : md(d)} ${wk(d)}</text>`;
+  }
+  return s + '</svg>';
+}
+document.getElementById('out').innerHTML = draw();
+</script>
+</body>
+</html>

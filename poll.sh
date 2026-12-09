@@ -30,7 +30,8 @@ export PATH="/opt/homebrew/bin:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:/us
 # alarm 뒤 exec 로 gh 에 SIGALRM 을 맡기던 방식은 Go 런타임이 SIGALRM 을 잡아 무시해 듣지 않았음 (2026-12-03 4시간 41분 멈춤)
 # 시간 초과는 124, 신호로 끝나면 128+신호 번호로 실패를 돌려줌
 GH_TIMEOUT="${GH_TIMEOUT:-60}"
-gh() {
+# 명령을 시간 제한을 두고 실행. 현황판 이미지를 그리는 Chrome 도 같은 이유로 이것으로 감쌈
+run_timeout() { # <초> <명령> [인자...]
   perl -e '
     my $t = shift;
     my $pid = fork;
@@ -41,7 +42,10 @@ gh() {
     waitpid($pid, 0);
     alarm 0;
     exit($? & 127 ? 128 + ($? & 127) : $? >> 8);
-  ' "$GH_TIMEOUT" gh "$@"
+  ' "$@"
+}
+gh() {
+  run_timeout "$GH_TIMEOUT" gh "$@"
 }
 
 # config.sh 에서 빠진 값의 기본값. 빈 배열도 선언해 둬야 bash 3.2 의 set -u 에서 길이를 셀 수 있음
@@ -76,6 +80,14 @@ DD_SITE="${DD_SITE:-datadoghq.com}"
 # 채널의 환경별 배포 현황판. 0 이면 올리지 않음
 STATUS_BOARD="${STATUS_BOARD:-1}"
 STATUS_BOARD_TITLE="${STATUS_BOARD_TITLE:-환경별 배포 현황}"
+# 현황판을 최근 BOARD_DAYS 일 태그 그림(PNG)으로 올림. 0 이거나 Chrome 렌더, 업로드가 실패하면 글 현황판
+# 그림을 올리려면 Slack 앱에 files:write 스코프가 있어야 함
+STATUS_BOARD_IMAGE="${STATUS_BOARD_IMAGE:-1}"
+BOARD_DAYS="${BOARD_DAYS:-7}"
+BOARD_CHROME="${BOARD_CHROME:-/Applications/Google Chrome.app/Contents/MacOS/Google Chrome}"
+BOARD_RENDER_TIMEOUT="${BOARD_RENDER_TIMEOUT:-60}"
+# 핫픽스 판정 기준 브랜치. 태그 커밋이 이 브랜치에 없으면 hotfix 브랜치에서 찍은 태그로 봄
+BOARD_MAIN_BRANCH="${BOARD_MAIN_BRANCH:-main}"
 DRY_RUN="${DRY_RUN:-0}"
 STALE_MINUTES="${STALE_MINUTES:-15}"
 RUNS_PER_REPO="${RUNS_PER_REPO:-10}"

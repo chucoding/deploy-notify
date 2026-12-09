@@ -2,6 +2,8 @@
 # 환경별 배포 현황. poll.sh 가 source 함
 # 1) 첫 환경이 아닌(stg, prd) 배포중 메시지에 다른 앱의 같은 환경 현황을 붙임. 함께 올려야 할 앱을 배포 직전에 보게 함
 # 2) 채널에 현황판 메시지 하나를 두고, 배포가 시작되거나 끝나면 그 메시지를 chat.update 로 다시 그림
+#    최근 BOARD_DAYS 일 태그를 앱마다 한 줄로 그린 PNG(board.html 을 headless Chrome 으로 찍음)와 그 위 글 몇 줄로 보여 줌
+#    Chrome 렌더나 Slack 업로드가 안 되면 앱과 환경별 최신 태그 칸을 모은 글 현황판으로 그림
 #    결과 메시지와 달리 고쳐서 쓰는 이유: 현황판은 채널에 고정해 두고 보는 메시지라 알림과 안 읽음 표시가 필요 없음
 #    고정은 사람이 채널에서 한 번 함. 봇이 고정하려면 pins:write 스코프가 더 필요해 넣지 않음
 #
@@ -10,8 +12,9 @@
 #   배포자와 시각은 태그에 없어 이 폴러가 알린 배포만 기록(board.json)에서 붙임
 #
 # 호출 전에 정해 두는 값
-#   REPO REPO_NAME ENV_NAME TAG RUN_ID STATE_ROOT DRY_RUN log() ghq() slack() mesc() button()
+#   REPO REPO_NAME ENV_NAME TAG RUN_ID ROOT STATE_ROOT DRY_RUN SLACK_TOKEN log() ghq() slack() mesc() button() run_timeout()
 #   config.sh 의 REPOS ENVIRONMENTS TAG_SUFFIX_PATTERN SLACK_CHANNEL WORKFLOW_FILE GITHUB_EMOJI RUNNING_EMOJI STATUS_BOARD STATUS_BOARD_TITLE
+#   STATUS_BOARD_IMAGE BOARD_DAYS BOARD_CHROME BOARD_RENDER_TIMEOUT BOARD_MAIN_BRANCH
 
 COLOR_BOARD="#1264A3"
 # 배포중 표시를 믿는 시간(초). 결과를 끝내 처리하지 못한 실행이 현황판에 배포중으로 영영 남지 않게 함
@@ -185,11 +188,186 @@ board_cell() { # <환경> <최신 태그> <기록 JSON> <다음 환경 대비 �
   jq -nc --arg t "*$env*"$'\n'"$text" '{type: "mrkdwn", text: $t}'
 }
 
-# 현황판을 다시 그림. 기록에 dirty 가 있을 때만 돎. 조회나 게시가 실패하면 dirty 를 남겨 다음 폴링에 다시 그림
-# 확인 대상 환경은 마지막 앞 환경(stg). 마지막 환경(prd)에 아직 없는 커밋이 있으면 경고
+# 저장소의 태그 전체. 한 줄에 "이름<TAB>커밋 sha". 조회 실패면 1
+# 앱 저장소 태그는 lightweight 라 ref 의 sha 가 곧 커밋 sha
+repo_tags() { # <owner/repo>
+  ghq "repos/$1/git/matching-refs/tags" --paginate --jq '.[] | [(.ref | sub("^refs/tags/"; "")), .object.sha] | @tsv'
+}
+
+# 태그 목록에서 환경의 가장 최근 태그. 없으면 빈 값
+latest_in() { # <repo_tags 출력> <환경>
+  cut -f1 <<< "$1" | grep -E "^$2-${TAG_SUFFIX_PATTERN}\$" | sort -V | tail -1 || true
+}
+
+# 핫픽스 판정. 태그 커밋이 BOARD_MAIN_BRANCH 에 없으면(hotfix 브랜치에서 찍은 태그) 핫픽스
+# {hf, base(분기한 커밋), base_date(그 커밋 날짜 YYYYMMDD), label(브랜치 이름)} 출력. 조회 실패면 1
+# hotfix 브랜치를 main 에 머지하면 그 뒤로는 판정이 사라지므로 board_sync 가 결과를 기록에 남겨 다시 묻지 않음
+# 브랜치 이름은 태그에 없어 그 커밋을 끝으로 둔 hotfix/* 브랜치에서 찾음(배포 워크플로가 main 과 hotfix/* 만 받음). 브랜치가 지워졌거나 더 나아갔으면 빈 값
+hotfix_info() { # <owner/repo> <태그> <커밋 sha>
+  local row ahead base at label
+  row=$(ghq "repos/$1/compare/$BOARD_MAIN_BRANCH...$2" \
+    --jq '[.ahead_by, .merge_base_commit.sha, .merge_base_commit.commit.committer.date] | @tsv') || return 1
+  IFS=$'\t' read -r ahead base at <<< "$row"
+  case "$ahead" in ''|*[!0-9]*) return 1 ;; esac
+  if [ "$ahead" = 0 ]; then echo '{"hf":false}'; return 0; fi
+  label=$(ghq "repos/$1/commits/$3/branches-where-head" \
+    --jq '[.[].name | select(startswith("hotfix/"))][0] // ""') || label=""
+  TZ=Asia/Seoul jq -nc --arg base "$base" --arg at "$at" --arg label "$label" \
+    '{hf: true, base: $base, base_date: ($at | fromdateiso8601 | strflocaltime("%Y%m%d")), label: $label}'
+}
+
+# 현황판 이미지의 앱 하나(board.html 의 BOARD.apps 항목)와 이미지 위에 붙일 글 줄(notes)
+# line: main 의 태그, branches: 핫픽스 브랜치마다 태그 묶음, prev: 지금 태그가 BOARD_DAYS 보다 오래된 환경
+# 날짜는 태그 이름(<환경>-YYYYMMDD-NN)에서 읽음. 이 형식이 아닌 태그는 그리지 않음
+board_app() { # <owner/repo> <태그 JSON 배열> <기록 JSON> <환경별 최신 태그 JSON> <핫픽스 기록 JSON> <오늘 YYYYMMDD>
+  jq -nc --arg name "${1#*/}" --argjson tags "$2" --argjson recs "$3" --argjson latest "$4" --argjson hf "$5" \
+    --arg today "$6" --argjson days "$BOARD_DAYS" --argjson envs "$(printf '%s\n' "${ENVIRONMENTS[@]}" | jq -R . | jq -sc .)" \
+    --argjson now "$(date +%s)" --argjson ttl "$BOARD_RUNNING_TTL" --arg running "${RUNNING_EMOJI:-🟡}" '
+    def esc: gsub("&"; "&amp;") | gsub("<"; "&lt;") | gsub(">"; "&gt;");
+    def ymd: strptime("%Y%m%d") | mktime;
+    def ago($date): ((($today | ymd) - ($date | ymd)) / 86400 | floor);
+    def active: .running and ($now - (.running.since // 0)) < $ttl;
+    def parse: . as $x | ($x.t | capture("^(?<e>.+)-(?<date>[0-9]{8})-(?<n>[0-9]+)$")) as $c
+      | $x + {e: $c.e, date: $c.date, n: ($c.n | tonumber)};
+    # 같은 날, 같은 환경은 마지막 번호 하나만
+    def dedupe: group_by([.d, .e]) | map(max_by(.n // 0));
+    def flag: {e, d, n, st, t};
+    def short: if (.t // "") != "" then "`" + (.t | esc) + "`" else .e end;
+
+    [$tags[] | parse | select(.e as $e | any($envs[]; . == $e)) | .d = ago(.date) | select(.d >= 0 and .d < $days)
+      | . as $t | ($recs[$t.e] // {}) as $r
+      | if ($r | active) and $r.running.tag == $t.t then .st = "running"
+        elif $r.failed.tag == $t.t then .st = $r.failed.result else . end
+      | .hf = ($hf[$t.t] // {hf: false})] as $win
+    | ($win | map(.t)) as $names
+    # 태그 잡이 아직 태그를 만들지 않은 배포중은 오늘 점에 붙임
+    | [$envs[] as $e | ($recs[$e] // {}) | select(active and ((.running.tag // "") as $rt | any($names[]; . == $rt) | not))
+        | {e: $e, d: 0, t: (.running.tag // ""), st: "running", hf: {hf: false},
+           n: (((.running.tag // "") | capture("-(?<n>[0-9]+)$") | .n | tonumber) // null)}] as $extra
+    | {
+        name: $name,
+        line: (($win + $extra) | map(select(.hf.hf | not)) | dedupe | map(flag)),
+        branches: ($win | map(select(.hf.hf)) | group_by(.hf.base) | map(. as $g | {
+          # 분기한 커밋에 찍힌 태그가 기간 안에 있으면 그 점에서, 없으면 커밋 날짜에서, 그것도 기간 밖이면 줄 왼쪽 끝에서 갈라짐
+          from: (([$win[] | select(.sha == $g[0].hf.base) | .d] | max)
+                 // (ago($g[0].hf.base_date) | if . >= 0 and . < $days then . else null end)),
+          label: (([$g[] | .hf.label | select(. != "")] | last) // "hotfix"),
+          tags: ($g | dedupe | map(flag))
+        })),
+        prev: [$envs[] as $e | select(any($win[]; .e == $e) | not) | ($latest[$e] // "") | select(. != "")
+          | . as $t | (({t: $t} | parse | {e, n, t, date: ((.date[4:6] | tonumber | tostring) + "/" + .date[6:8])}) // {e: $e, t: $t, date: $t})]
+      }
+    | .notes = (
+        [(.line + [.branches[].tags[]])[] | select(.st == "running")
+          | "\($running) *\($name | esc)* \(short) 배포중"
+            + ((($recs[.e] // {}).running.actor // "") | if . != "" then " (\(esc))" else "" end)]
+        + [(.line + [.branches[].tags[]])[] | select(.st == "failure" or .st == "cancelled")
+          | ":red_circle: *\($name | esc)* \(short) 배포 \(if .st == "failure" then "실패" else "취소" end)"]
+        + [.branches[] | ":fire: *\($name | esc)* `\(.label | esc)`에서 \(.tags | sort_by(-.d) | map(short) | join(", "))"])'
+}
+
+# board.html 의 높이 식과 맞춤. 앱마다 본줄 116, 핫픽스 브랜치마다 116 을 더함
+board_height() { # <앱 JSON 배열>
+  jq -r '16 + (map(116 + (.branches | length) * 116) | add // 0) + 44' <<< "$1"
+}
+
+# board.html 로 현황판 PNG 를 만듦. Chrome 이 없거나 실패, 시간 초과면 1
+# 잠든 맥에서 멈춘 자식 프로세스가 폴링 전체를 막은 적이 있어 gh 와 같이 시간 제한을 둠
+board_render() { # <앱 JSON 배열> <오늘 YYYYMMDD> <png 경로>
+  local dir rc
+  if [ ! -x "$BOARD_CHROME" ]; then
+    log "Chrome($BOARD_CHROME)이 없어 현황판을 글로 그림"
+    return 1
+  fi
+  dir=$(mktemp -d)
+  if ! cp "$ROOT/board.html" "$dir/board.html"; then
+    rm -rf "$dir"
+    log "현황판 그리기 틀($ROOT/board.html)이 없어 글로 그림"
+    return 1
+  fi
+  jq -nc --argjson apps "$1" --arg today "$2" --argjson days "$BOARD_DAYS" \
+    '"window.BOARD = " + ({today: $today, days: $days, apps: $apps} | tojson) + ";"' -r > "$dir/data.js"
+  rm -f "$3"
+  run_timeout "$BOARD_RENDER_TIMEOUT" "$BOARD_CHROME" --headless=new --disable-gpu --hide-scrollbars \
+    --no-first-run --no-default-browser-check --force-device-scale-factor=2 --user-data-dir="$dir/profile" \
+    --window-size="1280,$(board_height "$1")" --screenshot="$3" "file://$dir/board.html" > /dev/null 2>&1
+  rc=$?
+  rm -rf "$dir"
+  if [ "$rc" != 0 ] || [ ! -s "$3" ]; then
+    log "현황판 이미지 렌더 실패(종료 코드 $rc). 글로 그림"
+    return 1
+  fi
+}
+
+# 폼 인자로 부르는 Slack Web API. 파일 업로드 메서드는 JSON 본문을 받지 않음. 나머지는 slack() 과 같음
+slack_form() { # <메서드> [curl 인자...]
+  local res
+  SLACK_ERROR=""
+  if [ "${DRY_RUN:-0}" = "1" ]; then
+    log "[dry-run] Slack $1"
+    printf '{"ok":true,"file_id":"F-dry-%s","upload_url":""}' "$(date +%s)"
+    return 0
+  fi
+  res=$(printf 'header = "Authorization: Bearer %s"\n' "$SLACK_TOKEN" \
+    | curl -sS -m 30 -K - -X POST "https://slack.com/api/$1" "${@:2}")
+  if [ "$(jq -r '.ok' <<< "$res" 2>/dev/null)" != true ]; then
+    SLACK_ERROR=$(jq -r '.error // "unknown"' <<< "$res" 2>/dev/null || echo unknown)
+    log "Slack $1 실패: $SLACK_ERROR"
+    return 1
+  fi
+  printf '%s' "$res"
+}
+
+# PNG 를 채널에 공유하지 않고 올려 파일 id 를 출력. 메시지의 image 블록(slack_file)이 이 id 로 그림을 가리킴
+# files:write 스코프가 없으면(앱을 다시 설치하기 전) 실패하고 현황판은 글로 그림
+board_upload() { # <png 경로>
+  local res url id
+  res=$(slack_form files.getUploadURLExternal --data-urlencode "filename=deploy-board.png" \
+    --data-urlencode "length=$(stat -f %z "$1")") || return 1
+  url=$(jq -r '.upload_url // ""' <<< "$res")
+  id=$(jq -r '.file_id // ""' <<< "$res")
+  [ -n "$id" ] || return 1
+  if [ "${DRY_RUN:-0}" != "1" ] && ! curl -sS -f -m 60 -o /dev/null -F "file=@$1" "$url"; then
+    log "현황판 이미지 업로드 실패"
+    return 1
+  fi
+  slack_form files.completeUploadExternal \
+    --data-urlencode "files=$(jq -nc --arg id "$id" --arg t "$STATUS_BOARD_TITLE" '[{id: $id, title: $t}]')" > /dev/null || return 1
+  printf '%s' "$id"
+}
+
+# 지난 현황판 그림을 지움. 실패해도 현황판에는 영향이 없어 로그만 남김
+board_delete_file() { # <파일 id>
+  [ -n "$1" ] || return 0
+  slack_form files.delete --data-urlencode "file=$1" > /dev/null || true
+}
+
+# 글 현황판 payload. 이미지 현황판을 그리지 못할 때도 씀
+# 이미지 현황판이던 메시지를 chat.update 로 고칠 때만 빈 blocks 를 넣어 그림을 지움. 글 현황판끼리는 전과 같은 payload
+board_text_payload() { # <기존 ts> <앱별 section 블록 JSON 배열> <앞 현황판 그림 파일 id>
+  jq -n --arg channel "$SLACK_CHANNEL" --arg ts "$1" --arg color "$COLOR_BOARD" \
+    --arg title "$STATUS_BOARD_TITLE" --arg clock "$(board_clock)" --argjson sections "$2" --arg was_image "$3" '
+    {
+      channel: $channel,
+      text: $title,
+      attachments: [{
+        color: $color,
+        fallback: $title,
+        blocks: ([{type: "section", text: {type: "mrkdwn", text: (":pushpin: *" + $title + "*  마지막 갱신 " + $clock)}}] + $sections)
+      }]
+    } + (if $ts != "" then {ts: $ts} else {} end)
+      + (if $ts != "" and $was_image != "" then {blocks: []} else {} end)'
+}
+
+# 현황판을 다시 그림. 기록에 dirty 가 있을 때, 이미지 현황판이면 서울 날짜가 바뀌었을 때도 돎
+# 이미지에 "오늘"과 최근 BOARD_DAYS 일을 그리므로 배포가 없는 날에도 하루에 한 번 다시 그려야 함
+# 조회나 게시가 실패하면 dirty 를 남겨 다음 폴링에 다시 그림
+# 글 현황판의 확인 대상 환경은 마지막 앞 환경(stg). 마지막 환경(prd)에 아직 없는 커밋이 있으면 경고
+# 이미지 현황판은 Chrome 렌더나 업로드가 실패하면 글 현황판으로 그림
 board_sync() {
   [ "$STATUS_BOARD" = 1 ] || return 0
-  local f r e i n tag rec ahead next nbase nrec fields sections='[]' payload res ts check="" last=""
+  local f r e i n tsv tag rec ahead next nbase nrec fields sections='[]' payload res ts check="" last=""
+  local today image="$STATUS_BOARD_IMAGE" hf apps='[]' notes=() tjson recs latest name t sha info app png file="" old_file
   f=$(board_file)
   if [ ! -f "$f" ] || ! jq -e 'type == "object"' "$f" > /dev/null 2>&1; then
     # 기록이 깨지면 dirty 판정도 못 해 현황판이 조용히 멈춤. 메시지 ts 를 잃으므로 새로 올리고 다시 고정해야 함
@@ -202,20 +380,23 @@ board_sync() {
     board_edit '.apps |= map_values(map_values(if .running and ($now - (.running.since // 0)) >= $ttl then del(.running) else . end))' \
       --argjson now "$(date +%s)" --argjson ttl "$BOARD_RUNNING_TTL"
   fi
-  [ "$(jq -r '.dirty // false' "$f")" = true ] || return 0
+  today=$(TZ=Asia/Seoul date +%Y%m%d)
+  if [ "$(jq -r '.dirty // false' "$f")" != true ]; then
+    [ "$image" = 1 ] && [ "$(jq -r '.drawn_day // ""' "$f")" != "$today" ] || return 0
+  fi
   n=${#ENVIRONMENTS[@]}
   if [ "$n" -ge 2 ]; then check="${ENVIRONMENTS[$((n - 2))]}"; last="${ENVIRONMENTS[$((n - 1))]}"; fi
+  hf=$(jq -c '.hotfix // {}' "$f")
 
   for r in "${REPOS[@]}"; do
     fields='[]'
+    name="${r#*/}"
+    if ! tsv=$(repo_tags "$r"); then
+      log "$r 태그 조회 실패. 현황판은 다음 폴링에 다시 그림"
+      return 0
+    fi
     local tags=()
-    for (( i = 0; i < n; i++ )); do
-      if ! tag=$(latest_env_tag "$r" "${ENVIRONMENTS[$i]}"); then
-        log "$r 태그 조회 실패. 현황판은 다음 폴링에 다시 그림"
-        return 0
-      fi
-      tags+=("$tag")
-    done
+    for (( i = 0; i < n; i++ )); do tags+=("$(latest_in "$tsv" "${ENVIRONMENTS[$i]}")"); done
     for (( i = 0; i < n; i++ )); do
       e="${ENVIRONMENTS[$i]}"
       tag="${tags[$i]}"
@@ -230,50 +411,119 @@ board_sync() {
           failure|cancelled) nbase=$(jq -r '.tag // ""' <<< "$nrec") ;;
         esac
         if [ -n "$nbase" ]; then ahead=$(ahead_count "$r" "$nbase" "$tag"); fi
+        # 글 현황판처럼 배포중이거나 실패, 취소로 남은 태그에는 경고를 붙이지 않음
+        if [ -n "$ahead" ] && [ "$ahead" != 0 ] && [ -z "$(tag_state "$(board_record "$r" "$e")" "$tag")" ]; then
+          notes+=(":warning: *$(mesc "$name")* \`$(mesc "$tag")\`가 ${last}보다 ${ahead}커밋 앞")
+        fi
       fi
       rec=$(board_record "$r" "$e")
       fields=$(jq -c --argjson c "$(board_cell "$e" "$tag" "$rec" "$ahead" "$next")" '. + [$c]' <<< "$fields")
     done
-    sections=$(jq -c --arg name "${r#*/}" --argjson fields "$fields" \
+    sections=$(jq -c --arg name "$name" --argjson fields "$fields" \
       '. + [{type: "section", text: {type: "mrkdwn", text: ("*" + $name + "*")}, fields: $fields}]' <<< "$sections")
+
+    [ "$image" = 1 ] || continue
+    tjson=$(jq -Rnc '[inputs | select(. != "") | split("\t") | {t: .[0], sha: .[1]}]' <<< "$tsv")
+    # 기간 안 태그 중 핫픽스 판정이 없는 것만 물음. 실패하면 이번에는 main 태그로 그리고 다음에 다시 물음
+    while IFS=$'\t' read -r t sha; do
+      [ -n "$t" ] || continue
+      if info=$(hotfix_info "$r" "$t" "$sha"); then
+        hf=$(jq -c --arg r "$r" --arg t "$t" --argjson i "$info" '.[$r][$t] = $i' <<< "$hf")
+      else
+        log "$r $t 핫픽스 판정 조회 실패. 다음에 다시 봄"
+      fi
+    done < <(jq -r --argjson hf "$hf" --arg r "$r" --arg today "$today" --argjson days "$BOARD_DAYS" '
+        def ymd: strptime("%Y%m%d") | mktime;
+        .[] | select(($hf[$r] // {})[.t] == null)
+        | select((.t | capture("-(?<d>[0-9]{8})-[0-9]+$").d) as $d | ((($today | ymd) - ($d | ymd)) / 86400) < $days)
+        | [.t, .sha] | @tsv' <<< "$tjson")
+    recs=$(jq -c --arg r "$r" '.apps[$r] // {}' "$f")
+    latest='{}'
+    for (( i = 0; i < n; i++ )); do
+      latest=$(jq -c --arg e "${ENVIRONMENTS[$i]}" --arg t "${tags[$i]}" '.[$e] = $t' <<< "$latest")
+    done
+    if ! app=$(board_app "$r" "$tjson" "$recs" "$latest" "$(jq -c --arg r "$r" '.[$r] // {}' <<< "$hf")" "$today"); then
+      log "$r 현황판 이미지 데이터 만들기 실패. 글로 그림"
+      image=0
+      continue
+    fi
+    while IFS= read -r t; do notes+=("$t"); done < <(jq -r '.notes[]' <<< "$app")
+    apps=$(jq -c --argjson a "$app" '. + [$a | del(.notes)]' <<< "$apps")
   done
 
   ts=$(jq -r '.ts // ""' "$f")
+  old_file=$(jq -r '.file // ""' "$f")
+  png="$STATE_ROOT/board.png"
   payload=$(mktemp)
+  if [ "$image" = 1 ] && board_render "$apps" "$today" "$png" && file=$(board_upload "$png"); then
+    [ "${#notes[@]}" -gt 0 ] || notes=(":large_green_circle: 배포중이거나 실패한 배포 없음")
+    jq -n --arg channel "$SLACK_CHANNEL" --arg ts "$ts" --arg title "$STATUS_BOARD_TITLE" --arg clock "$(board_clock)" \
+      --arg notes "$(printf '%s\n' "${notes[@]}")" --arg file "$file" --argjson days "$BOARD_DAYS" '
+      {
+        channel: $channel,
+        text: $title,
+        blocks: [
+          {type: "section", text: {type: "mrkdwn", text: (":pushpin: *" + $title + "*  마지막 갱신 " + $clock + "\n" + ($notes | rtrimstr("\n")))}},
+          {type: "image", slack_file: {id: $file}, alt_text: ($title + " 최근 \($days)일 배포 태그")}
+        ],
+        attachments: []
+      } + (if $ts != "" then {ts: $ts} else {} end)' > "$payload"
+    # 그림 메시지가 거절되면 올린 파일을 지우고 글 현황판으로 다시 보냄. 그대로 두면 폴링마다 렌더와 업로드를 되풀이함
+    if ! board_send "$payload" "$ts"; then
+      board_delete_file "$file"
+      file=""
+      log "현황판 그림 메시지를 보내지 못해(${SLACK_ERROR:-unknown}) 글로 그림"
+      board_text_payload "$ts" "$sections" "$old_file" > "$payload"
+      if ! board_send "$payload" "$ts"; then rm -f "$payload"; return 0; fi
+    fi
+  else
+    board_text_payload "$ts" "$sections" "$old_file" > "$payload"
+    if ! board_send "$payload" "$ts"; then rm -f "$payload"; return 0; fi
+  fi
+  rm -f "$payload"
+  [ "$old_file" != "$file" ] && board_delete_file "$old_file"
+  # board_edit 는 dirty 를 켜므로 쓰지 않고 직접 기록. 핫픽스 판정은 그리는 기간의 두 배(최소 14일) 안 태그만 남김
   res=$(mktemp)
-  jq -n --arg channel "$SLACK_CHANNEL" --arg ts "$ts" --arg color "$COLOR_BOARD" \
-    --arg title "$STATUS_BOARD_TITLE" --arg clock "$(board_clock)" --argjson sections "$sections" '
-    {
-      channel: $channel,
-      text: $title,
-      attachments: [{
-        color: $color,
-        fallback: $title,
-        blocks: ([{type: "section", text: {type: "mrkdwn", text: (":pushpin: *" + $title + "*  마지막 갱신 " + $clock)}}] + $sections)
-      }]
-    } + (if $ts != "" then {ts: $ts} else {} end)' > "$payload"
+  jq --arg ts "$BOARD_TS" --arg today "$today" --arg file "$file" --argjson hf "$hf" \
+    --argjson keep "$(( BOARD_DAYS * 2 > 14 ? BOARD_DAYS * 2 : 14 ))" '
+    def ymd: strptime("%Y%m%d") | mktime;
+    .ts = $ts | .dirty = false | .drawn_day = $today
+    | (if $file != "" then .file = $file else del(.file) end)
+    | .hotfix = ($hf | map_values(with_entries(select(
+        (.key | capture("-(?<d>[0-9]{8})-[0-9]+$").d) as $d | (($today | ymd) - ($d | ymd)) / 86400 < $keep))))' \
+    "$f" > "$res" && mv "$res" "$f"
+}
 
-  # 서브셸 없이 불러 SLACK_ERROR 를 받음. 현황판 메시지가 지워졌으면 새로 올림
-  if [ -n "$ts" ] && ! slack chat.update "$payload" > "$res"; then
+# 현황판 payload 를 chat.update 나 chat.postMessage 로 보내고 메시지 ts 를 BOARD_TS 에 남김
+# 방금 올린 그림을 Slack 이 아직 처리하지 못하면 image 블록이 거절될 수 있어 잠시 뒤 두 번까지 다시 보냄
+board_send() { # <payload 파일> <기존 ts>
+  local payload="$1" ts="$2" res try
+  res=$(mktemp)
+  BOARD_TS=""
+  if [ -n "$ts" ]; then
+    for try in 1 2 3; do
+      slack chat.update "$payload" > "$res" && { BOARD_TS="$ts"; rm -f "$res"; return 0; }
+      [ "${SLACK_ERROR:-}" = invalid_blocks ] && [ "$try" -lt 3 ] && sleep 3 && continue
+      break
+    done
     if [ "${SLACK_ERROR:-}" != message_not_found ]; then
-      rm -f "$payload" "$res"
-      return 0
+      rm -f "$res"
+      return 1
     fi
     log "현황판 메시지($ts)가 지워져 새로 올림. 채널에 다시 고정해 주세요"
-    ts=""
-    jq 'del(.ts)' "$payload" > "$res" && mv "$res" "$payload"
-    res=$(mktemp)
   fi
-  if [ -z "$ts" ]; then
-    if ! slack chat.postMessage "$payload" > "$res"; then
-      rm -f "$payload" "$res"
+  jq 'del(.ts) | with_entries(select(.value != []))' "$payload" > "$res" && mv "$res" "$payload"
+  res=$(mktemp)
+  for try in 1 2 3; do
+    if slack chat.postMessage "$payload" > "$res"; then
+      BOARD_TS=$(jq -r '.ts' "$res")
+      rm -f "$res"
+      log "현황판 게시 (ts $BOARD_TS). 채널에 고정해 주세요"
       return 0
     fi
-    ts=$(jq -r '.ts' "$res")
-    log "현황판 게시 (ts $ts). 채널에 고정해 주세요"
-  fi
-  rm -f "$payload" "$res"
-  # board_edit 는 dirty 를 켜므로 쓰지 않고 직접 기록
-  res=$(mktemp)
-  jq --arg ts "$ts" '.ts = $ts | .dirty = false' "$f" > "$res" && mv "$res" "$f"
+    [ "${SLACK_ERROR:-}" = invalid_blocks ] && [ "$try" -lt 3 ] && sleep 3 && continue
+    break
+  done
+  rm -f "$res"
+  return 1
 }

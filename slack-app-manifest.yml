@@ -13,6 +13,9 @@ oauth_config:
     bot:
       # chat.postMessage 로 게시, chat.delete 로 결과를 올린 뒤 배포중 메시지 삭제, chat.update 로 현황판 갱신
       - chat:write
+      # 현황판 그림(PNG)을 채널에 공유하지 않고 올려 메시지의 image 블록에 쓰고, 다시 그리면 지난 그림을 files.delete 로 지움
+      # 없으면 현황판은 글로만 그림
+      - files:write
 settings:
   org_deploy_enabled: false
   socket_mode_enabled: false
