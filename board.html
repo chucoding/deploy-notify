@@ -129,7 +129,9 @@ function draw() {
         // 마지막 핫픽스 태그와 같은 날 머지했으면 그 점 오른쪽에서 합침
         const mx = Math.max(x(b.merged), lastX + 50, fx + 80);
         s += `<path d="${fork} L ${mx - 34} ${hy} C ${mx} ${hy}, ${mx} ${hy}, ${mx} ${ly}" fill="none" stroke="${HF}" stroke-width="3" stroke-linecap="round"/>`;
-        s += `<text x="${mx + 8}" y="${(ly + hy) / 2 + 4}" font-size="12" font-weight="700" fill="${HF}">${esc(main)} 머지</text>`;
+        // 갈래 줄 바로 위에 적음. 가운데에 두면 갈래가 둘 이상일 때 위 갈래의 깃발과 겹침
+        // 브랜치 이름과 같은 높이라 이름 끝보다 앞이면 이름 뒤로 밂
+        s += `<text x="${Math.max(mx + 8, fx + 40 + textW(b.label, 12) + 12)}" y="${hy - 8}" font-size="12" font-weight="700" fill="${HF}">${esc(main)} 머지</text>`;
         merges.push(mx);
       }
       s += `<text x="${fx + 40}" y="${hy - 8}" font-size="12" font-weight="700" fill="${HF}">${esc(b.label)}</text>`;

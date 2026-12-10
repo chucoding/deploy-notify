@@ -220,17 +220,21 @@ hotfix_info() { # <owner/repo> <태그> <커밋 sha>
 }
 
 # 이미 BOARD_MAIN_BRANCH 에 머지된 hotfix 브랜치의 태그 판정. 머지 전에 판정하지 못했을 때(폴러를 처음 켰거나 기록이 지워짐) 씀
-# 태그 커밋을 들여온 PR 이 hotfix/* 에서 main 으로 머지한 PR 이면 핫픽스. 머지 커밋(또는 squash 커밋)에 찍은 태그는 main 태그로 봄
+# 태그 커밋을 들여온 PR 이 hotfix/* 에서 main 으로 머지한 PR 이고 그 커밋이 PR 커밋 목록에 있으면 핫픽스
+# 머지 커밋, squash 커밋, 리베이스 머지로 main 에 새로 만든 커밋에 찍은 태그는 PR 커밋 목록에 없어 main 태그로 봄
+# 이 조회가 실패하면 compare 실패와 같이 판정 실패로 돌려 BOARD_HOTFIX_TRIES 번까지 다시 물음
 # 분기한 커밋은 PR 첫 커밋의 부모. 브랜치 안에서 main 을 병합했으면 merge base 는 그 시점으로 옮겨지므로 쓰지 않음
 # {hf, base, base_date, label, merged(머지한 날 YYYYMMDD)} 또는 {hf:false} 출력. 조회 실패면 1
 hotfix_merged_info() { # <owner/repo> <커밋 sha>
-  local pr num label merged base at
+  local pr num label merged commits base at
   pr=$(ghq "repos/$1/commits/$2/pulls") || return 1
   IFS=$'\t' read -r num label merged < <(jq -r --arg base "$BOARD_MAIN_BRANCH" --arg sha "$2" '
     [.[] | select(.base.ref == $base and .merged_at != null and (.head.ref | startswith("hotfix/")) and .merge_commit_sha != $sha)]
     | first // empty | [.number, .head.ref, .merged_at] | @tsv' <<< "$pr")
   if [ -z "${num:-}" ]; then echo '{"hf":false}'; return 0; fi
-  base=$(ghq "repos/$1/pulls/$num/commits" --jq '.[0].parents[0].sha // ""') || return 1
+  commits=$(ghq "repos/$1/pulls/$num/commits" --paginate --jq '.[] | [.sha, (.parents[0].sha // "")] | @tsv') || return 1
+  if ! cut -f1 <<< "$commits" | grep -qx "$2"; then echo '{"hf":false}'; return 0; fi
+  base=$(head -1 <<< "$commits" | cut -f2)
   [ -n "$base" ] || return 1
   at=$(ghq "repos/$1/commits/$base" --jq '.commit.committer.date') || return 1
   TZ=Asia/Seoul jq -nc --arg base "$base" --arg at "$at" --arg label "$label" --arg merged "$merged" \
@@ -292,7 +296,7 @@ board_app() { # <owner/repo> <태그 JSON 배열> <기록 JSON> <환경별 최�
                  // (ago($g[0].hf.base_date) | if . != null and . >= 0 and . < $days then . else null end)),
           label: (([$g[] | .hf.label | select(. != "")] | last) // "hotfix"),
           # main 에 머지한 날. 마지막 핫픽스 태그보다 앞서면(머지 뒤 같은 브랜치에서 또 찍음) 아직 머지 전으로 봄
-          merged: (($mg[$g[0].hf.base].at // ([$g[].hf.merged | select(. != null)] | max)) as $at | if $at == null then null else ago($at) end
+          merged: (([$mg[$g[0].hf.base].at, ($g[].hf.merged)] | map(select(. != null)) | max) as $at | if $at == null then null else ago($at) end
                    | if . != null and . >= 0 and . <= ([$g[].d] | min) then . else null end),
           tags: ($g | dedupe | map(flag))
         })),
@@ -526,12 +530,15 @@ board_sync() {
         | ($c.d | ymd) as $at | select($at != null)
         | select(((($today | ymd) - $at) / 86400) as $ago | $ago >= 0 and $ago < $days)
         | [.t, .sha] | @tsv' <<< "$tjson")
-    # 기간 안 핫픽스 브랜치(분기한 커밋으로 묶음) 중 머지를 아직 못 본 것만 물음. 실패하면 이번에는 머지 전으로 그림
+    # 기간 안 핫픽스 브랜치(분기한 커밋으로 묶음) 중 머지를 아직 못 봤거나 아는 머지가 마지막 핫픽스 태그보다 앞선 것만 물음
+    # 같은 브랜치는 하루 한 번만 물음(checked). 실패하면 이번에는 머지 전으로 그림
     # 머지만으로는 현황판을 다시 그리지 않으므로 머지 표시는 다음 배포나 날짜가 바뀔 때 다시 그릴 때 나타남
-    while IFS=$'\t' read -r base label sha; do
+    # 브랜치 이름은 빈 값일 수 있어 마지막 필드로 둠. 탭은 IFS 공백 문자라 가운데 빈 필드는 합쳐져 사라짐
+    while IFS=$'\t' read -r base sha label; do
       [ -n "$base" ] || continue
       if info=$(hotfix_merge "$r" "$label" "$sha"); then
-        [ "$info" = '{}' ] || mg=$(jq -c --arg r "$r" --arg b "$base" --argjson i "$info" '.[$r][$b] = $i' <<< "$mg")
+        mg=$(jq -c --arg r "$r" --arg b "$base" --arg today "$today" --argjson i "$info" \
+          '.[$r][$b] = ((.[$r][$b] // {}) + $i + {checked: $today})' <<< "$mg")
       else
         log "$r $label 핫픽스 머지 조회 실패. 머지 전으로 그림"
       fi
@@ -542,9 +549,12 @@ board_sync() {
           | ($c.d | ymd) as $at | select($at != null)
           | select(((($today | ymd) - $at) / 86400) as $ago | $ago >= 0 and $ago < $days)
           | . + {d: $c.d, n: ($c.n | tonumber), hf: ($hf[.t] // {})} | select(.hf.hf == true)]
-        | group_by(.hf.base)[] | select($mg[.[0].hf.base].at == null and all(.[]; .hf.merged == null))
+        # 아는 머지 날짜가 없거나 마지막 핫픽스 태그보다 앞서면(머지 뒤 같은 브랜치에서 또 찍음) 다시 물음
+        | group_by(.hf.base)[]
+        | select(([$mg[.[0].hf.base].at, (.[].hf.merged)] | map(select(. != null)) | max) as $known
+                 | ($known == null or $known < ([.[].d] | max)) and $mg[.[0].hf.base].checked != $today)
         | (max_by([.d, .n])) as $last
-        | [$last.hf.base, (([.[].hf.label | select(. != "")] | last) // ""), $last.sha] | @tsv' <<< "$tjson")
+        | [$last.hf.base, $last.sha, (([.[].hf.label | select(. != "")] | last) // "")] | @tsv' <<< "$tjson")
     recs=$(jq -c --arg r "$r" '.apps[$r] // {}' "$f")
     latest='{}'
     for (( i = 0; i < n; i++ )); do
