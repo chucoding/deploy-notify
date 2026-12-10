@@ -203,7 +203,7 @@ latest_in() { # <repo_tags 출력> <환경>
 
 # 핫픽스 판정. 태그 커밋이 BOARD_MAIN_BRANCH 에 없으면(hotfix 브랜치에서 찍은 태그) 핫픽스
 # {hf, base(분기한 커밋), base_date(그 커밋 날짜 YYYYMMDD), label(브랜치 이름)} 출력. 조회 실패면 1
-# hotfix 브랜치를 main 에 머지하면 그 뒤로는 판정이 사라지므로 board_sync 가 결과를 기록에 남겨 다시 묻지 않음
+# hotfix 브랜치를 main 에 머지하면 이 판정은 사라지므로 board_sync 가 결과를 기록에 남겨 다시 묻지 않음. 이미 머지된 뒤면 hotfix_merged_info 로 판정
 # 브랜치 이름은 태그에 없어 그 커밋을 끝으로 둔 hotfix/* 브랜치에서 찾음(배포 워크플로가 main 과 hotfix/* 만 받음). 브랜치가 지워졌거나 더 나아갔으면 빈 값
 # 결과는 기록에 남아 다시 묻지 않으므로 브랜치 조회가 실패하면 빈 이름으로 굳히지 않고 판정 전체를 실패로 돌림
 hotfix_info() { # <owner/repo> <태그> <커밋 sha>
@@ -212,20 +212,55 @@ hotfix_info() { # <owner/repo> <태그> <커밋 sha>
     --jq '[.ahead_by, .merge_base_commit.sha, .merge_base_commit.commit.committer.date] | @tsv') || return 1
   IFS=$'\t' read -r ahead base at <<< "$row"
   case "$ahead" in ''|*[!0-9]*) return 1 ;; esac
-  if [ "$ahead" = 0 ]; then echo '{"hf":false}'; return 0; fi
+  if [ "$ahead" = 0 ]; then hotfix_merged_info "$1" "$3"; return; fi
   label=$(ghq "repos/$1/commits/$3/branches-where-head" \
     --jq '[.[].name | select(startswith("hotfix/"))][0] // ""') || return 1
   TZ=Asia/Seoul jq -nc --arg base "$base" --arg at "$at" --arg label "$label" \
     '{hf: true, base: $base, base_date: ($at | fromdateiso8601 | strflocaltime("%Y%m%d")), label: $label}'
 }
 
+# 이미 BOARD_MAIN_BRANCH 에 머지된 hotfix 브랜치의 태그 판정. 머지 전에 판정하지 못했을 때(폴러를 처음 켰거나 기록이 지워짐) 씀
+# 태그 커밋을 들여온 PR 이 hotfix/* 에서 main 으로 머지한 PR 이면 핫픽스. 머지 커밋(또는 squash 커밋)에 찍은 태그는 main 태그로 봄
+# 분기한 커밋은 PR 첫 커밋의 부모. 브랜치 안에서 main 을 병합했으면 merge base 는 그 시점으로 옮겨지므로 쓰지 않음
+# {hf, base, base_date, label, merged(머지한 날 YYYYMMDD)} 또는 {hf:false} 출력. 조회 실패면 1
+hotfix_merged_info() { # <owner/repo> <커밋 sha>
+  local pr num label merged base at
+  pr=$(ghq "repos/$1/commits/$2/pulls") || return 1
+  IFS=$'\t' read -r num label merged < <(jq -r --arg base "$BOARD_MAIN_BRANCH" --arg sha "$2" '
+    [.[] | select(.base.ref == $base and .merged_at != null and (.head.ref | startswith("hotfix/")) and .merge_commit_sha != $sha)]
+    | first // empty | [.number, .head.ref, .merged_at] | @tsv' <<< "$pr")
+  if [ -z "${num:-}" ]; then echo '{"hf":false}'; return 0; fi
+  base=$(ghq "repos/$1/pulls/$num/commits" --jq '.[0].parents[0].sha // ""') || return 1
+  [ -n "$base" ] || return 1
+  at=$(ghq "repos/$1/commits/$base" --jq '.commit.committer.date') || return 1
+  TZ=Asia/Seoul jq -nc --arg base "$base" --arg at "$at" --arg label "$label" --arg merged "$merged" \
+    '{hf: true, base: $base, label: $label,
+      base_date: ($at | fromdateiso8601 | strflocaltime("%Y%m%d")), merged: ($merged | fromdateiso8601 | strflocaltime("%Y%m%d"))}'
+}
+
+# 핫픽스 브랜치가 BOARD_MAIN_BRANCH 에 머지된 날. 머지했으면 {at: YYYYMMDD}, 아직이면 {}, 조회 실패면 1
+# 머지는 PR 로 한다고 보고 PR 의 merged_at 을 씀. squash 머지면 태그 커밋이 main 에 없어 커밋으로는 PR 을 못 찾으므로 브랜치 이름으로 먼저 찾음
+# 브랜치 이름을 모르면 커밋에 연결된 PR 로 찾음(머지 커밋 방식일 때만 찾힘)
+hotfix_merge() { # <owner/repo> <브랜치 이름 또는 빈 값> <태그 커밋 sha>
+  local prs at
+  if [ -n "$2" ]; then
+    prs=$(ghq "repos/$1/pulls" -X GET -f state=closed -f base="$BOARD_MAIN_BRANCH" -f head="${1%%/*}:$2") || return 1
+  else
+    prs=$(ghq "repos/$1/commits/$3/pulls") || return 1
+  fi
+  at=$(jq -r --arg base "$BOARD_MAIN_BRANCH" \
+    '[.[] | select(.base.ref == $base) | .merged_at | select(. != null)] | max // ""' <<< "$prs") || return 1
+  if [ -z "$at" ]; then echo '{}'; return 0; fi
+  TZ=Asia/Seoul jq -nc --arg at "$at" '{at: ($at | fromdateiso8601 | strflocaltime("%Y%m%d"))}'
+}
+
 # 현황판 이미지의 앱 하나(board.html 의 BOARD.apps 항목)와 이미지 위에 붙일 글 줄(notes)
-# line: main 의 태그, branches: 핫픽스 브랜치마다 태그 묶음, prev: 지금 태그가 BOARD_DAYS 보다 오래된 환경
+# line: main 의 태그, branches: 핫픽스 브랜치마다 태그 묶음(merged: main 에 머지한 날, 아직이면 null), prev: 지금 태그가 BOARD_DAYS 보다 오래된 환경
 # 날짜는 태그 이름(<환경>-YYYYMMDD-NN)에서 읽음. 이 형식이 아닌 태그는 그리지 않음
-board_app() { # <owner/repo> <태그 JSON 배열> <기록 JSON> <환경별 최신 태그 JSON> <핫픽스 기록 JSON> <오늘 YYYYMMDD>
-  jq -nc --arg name "${1#*/}" --argjson tags "$2" --argjson recs "$3" --argjson latest "$4" --argjson hf "$5" \
+board_app() { # <owner/repo> <태그 JSON 배열> <기록 JSON> <환경별 최신 태그 JSON> <핫픽스 기록 JSON> <오늘 YYYYMMDD> <머지 기록 JSON>
+  jq -nc --arg name "${1#*/}" --argjson tags "$2" --argjson recs "$3" --argjson latest "$4" --argjson hf "$5" --argjson mg "$7" \
     --arg today "$6" --argjson days "$BOARD_DAYS" --argjson envs "$(printf '%s\n' "${ENVIRONMENTS[@]}" | jq -R . | jq -sc .)" \
-    --argjson now "$(date +%s)" --argjson ttl "$BOARD_RUNNING_TTL" --arg running "${RUNNING_EMOJI:-🟡}" '
+    --argjson now "$(date +%s)" --argjson ttl "$BOARD_RUNNING_TTL" --arg running "${RUNNING_EMOJI:-🟡}" --arg mainb "$BOARD_MAIN_BRANCH" '
     def esc: gsub("&"; "&amp;") | gsub("<"; "&lt;") | gsub(">"; "&gt;");
     # 20261399 같은 날짜가 아닌 숫자는 null 로 두고 그리지 않음. 태그 하나 때문에 현황판 전체가 멈추지 않게 함
     def ymd: try (strptime("%Y%m%d") | mktime) catch null;
@@ -256,6 +291,9 @@ board_app() { # <owner/repo> <태그 JSON 배열> <기록 JSON> <환경별 최�
           from: (([$win[] | select(.sha == $g[0].hf.base) | .d] | max)
                  // (ago($g[0].hf.base_date) | if . != null and . >= 0 and . < $days then . else null end)),
           label: (([$g[] | .hf.label | select(. != "")] | last) // "hotfix"),
+          # main 에 머지한 날. 마지막 핫픽스 태그보다 앞서면(머지 뒤 같은 브랜치에서 또 찍음) 아직 머지 전으로 봄
+          merged: (($mg[$g[0].hf.base].at // ([$g[].hf.merged | select(. != null)] | max)) as $at | if $at == null then null else ago($at) end
+                   | if . != null and . >= 0 and . <= ([$g[].d] | min) then . else null end),
           tags: ($g | dedupe | map(flag))
         })),
         prev: [$envs[] as $e | select(any($win[]; .e == $e) | not) | ($latest[$e] // "") | select(. != "")
@@ -267,7 +305,8 @@ board_app() { # <owner/repo> <태그 JSON 배열> <기록 JSON> <환경별 최�
             + ((($recs[.e] // {}).running.actor // "") | if . != "" then " (\(esc))" else "" end)]
         + [(.line + [.branches[].tags[]])[] | select(.st == "failure" or .st == "cancelled")
           | ":red_circle: *\($name | esc)* \(short) 배포 \(if .st == "failure" then "실패" else "취소" end)"]
-        + [.branches[] | ":fire: *\($name | esc)* `\(.label | esc)`에서 \(.tags | sort_by(-.d) | map(short) | join(", "))"])'
+        + [.branches[] | ":fire: *\($name | esc)* `\(.label | esc)`에서 \(.tags | sort_by(-.d) | map(short) | join(", "))"
+          + (if .merged != null then ", \($mainb | esc) 머지" else "" end)])'
 }
 
 # 점 하나에 쌓을 수 있는 깃발 줄 수. 환경 수만큼이되 최소 3
@@ -296,8 +335,8 @@ board_render() { # <앱 JSON 배열> <오늘 YYYYMMDD> <png 경로>
     return 1
   fi
   # data.js 가 없으면 board.html 이 예시 데이터를 그리므로 만들지 못하면 그리지 않음
-  if ! jq -nc --argjson apps "$1" --arg today "$2" --argjson days "$BOARD_DAYS" --argjson rows "$(board_rows)" \
-       '"window.BOARD = " + ({today: $today, days: $days, rows: $rows, apps: $apps} | tojson) + ";"' -r > "$dir/data.js" \
+  if ! jq -nc --argjson apps "$1" --arg today "$2" --argjson days "$BOARD_DAYS" --argjson rows "$(board_rows)" --arg main "$BOARD_MAIN_BRANCH" \
+       '"window.BOARD = " + ({today: $today, days: $days, rows: $rows, main: $main, apps: $apps} | tojson) + ";"' -r > "$dir/data.js" \
      || [ ! -s "$dir/data.js" ]; then
     rm -rf "$dir"
     log "현황판 그림 데이터를 쓰지 못해 글로 그림"
@@ -425,6 +464,7 @@ board_sync() {
   n=${#ENVIRONMENTS[@]}
   if [ "$n" -ge 2 ]; then check="${ENVIRONMENTS[$((n - 2))]}"; last="${ENVIRONMENTS[$((n - 1))]}"; fi
   hf=$(jq -c '.hotfix // {}' "$f")
+  mg=$(jq -c '.hotfix_merged // {}' "$f")
   envs_json=$(printf '%s\n' "${ENVIRONMENTS[@]}" | jq -R . | jq -sc .)
 
   for r in "${REPOS[@]}"; do
@@ -486,12 +526,32 @@ board_sync() {
         | ($c.d | ymd) as $at | select($at != null)
         | select(((($today | ymd) - $at) / 86400) as $ago | $ago >= 0 and $ago < $days)
         | [.t, .sha] | @tsv' <<< "$tjson")
+    # 기간 안 핫픽스 브랜치(분기한 커밋으로 묶음) 중 머지를 아직 못 본 것만 물음. 실패하면 이번에는 머지 전으로 그림
+    # 머지만으로는 현황판을 다시 그리지 않으므로 머지 표시는 다음 배포나 날짜가 바뀔 때 다시 그릴 때 나타남
+    while IFS=$'\t' read -r base label sha; do
+      [ -n "$base" ] || continue
+      if info=$(hotfix_merge "$r" "$label" "$sha"); then
+        [ "$info" = '{}' ] || mg=$(jq -c --arg r "$r" --arg b "$base" --argjson i "$info" '.[$r][$b] = $i' <<< "$mg")
+      else
+        log "$r $label 핫픽스 머지 조회 실패. 머지 전으로 그림"
+      fi
+    done < <(jq -r --argjson hf "$(jq -c --arg r "$r" '.[$r] // {}' <<< "$hf")" --argjson mg "$(jq -c --arg r "$r" '.[$r] // {}' <<< "$mg")" \
+        --arg today "$today" --argjson days "$BOARD_DAYS" '
+        def ymd: try (strptime("%Y%m%d") | mktime) catch null;
+        [.[] | (.t | capture("-(?<d>[0-9]{8})-(?<n>[0-9]+)$")) as $c
+          | ($c.d | ymd) as $at | select($at != null)
+          | select(((($today | ymd) - $at) / 86400) as $ago | $ago >= 0 and $ago < $days)
+          | . + {d: $c.d, n: ($c.n | tonumber), hf: ($hf[.t] // {})} | select(.hf.hf == true)]
+        | group_by(.hf.base)[] | select($mg[.[0].hf.base].at == null and all(.[]; .hf.merged == null))
+        | (max_by([.d, .n])) as $last
+        | [$last.hf.base, (([.[].hf.label | select(. != "")] | last) // ""), $last.sha] | @tsv' <<< "$tjson")
     recs=$(jq -c --arg r "$r" '.apps[$r] // {}' "$f")
     latest='{}'
     for (( i = 0; i < n; i++ )); do
       latest=$(jq -c --arg e "${ENVIRONMENTS[$i]}" --arg t "${tags[$i]}" '.[$e] = $t' <<< "$latest")
     done
-    if ! app=$(board_app "$r" "$tjson" "$recs" "$latest" "$(jq -c --arg r "$r" '.[$r] // {}' <<< "$hf")" "$today"); then
+    if ! app=$(board_app "$r" "$tjson" "$recs" "$latest" "$(jq -c --arg r "$r" '.[$r] // {}' <<< "$hf")" "$today" \
+         "$(jq -c --arg r "$r" '.[$r] // {}' <<< "$mg")"); then
       log "$r 현황판 이미지 데이터 만들기 실패. 글로 그림"
       image=0
       continue
@@ -503,11 +563,16 @@ board_sync() {
   # 핫픽스 판정은 게시 결과와 무관하게 바로 남김. 게시가 실패해 일찍 끝나도 폴링마다 compare 를 다시 부르지 않게 함
   # board_edit 는 dirty 를 켜므로 쓰지 않고 직접 기록. 그리는 기간의 두 배(최소 14일) 안 태그만 남김
   res=$(mktemp)
-  jq --arg today "$today" --argjson hf "$hf" --argjson keep "$(( BOARD_DAYS * 2 > 14 ? BOARD_DAYS * 2 : 14 ))" '
+  jq --arg today "$today" --argjson hf "$hf" --argjson mg "$mg" --argjson keep "$(( BOARD_DAYS * 2 > 14 ? BOARD_DAYS * 2 : 14 ))" '
     def ymd: try (strptime("%Y%m%d") | mktime) catch null;
     .hotfix = ($hf | map_values(with_entries(select(
         ((.key | capture("-(?<d>[0-9]{8})-[0-9]+$").d) // "" | ymd) as $at
-        | $at != null and (($today | ymd) - $at) / 86400 < $keep))))' \
+        | $at != null and (($today | ymd) - $at) / 86400 < $keep))))
+    # 머지 기록은 남은 핫픽스 판정이 가리키는 분기 커밋 것만 남김
+    | .hotfix as $kept
+    | .hotfix_merged = ($mg | with_entries(.key as $r
+        | .value |= with_entries(select(.key as $b | any(($kept[$r] // {})[]; .base == $b))))
+        | with_entries(select(.value != {})))' \
     "$f" > "$res" && mv "$res" "$f" || rm -f "$res"
   ts=$(jq -r '.ts // ""' "$f")
   old_file=$(jq -r '.file // ""' "$f")

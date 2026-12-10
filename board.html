@@ -5,7 +5,8 @@
 
   앱마다 가로줄 하나. 배포가 있던 날짜에 점을 찍고 그날 찍힌 환경 태그를 깃발로 붙임. 최근 7일만
   환경 사이를 선으로 잇지 않음. 배포는 태그 방식이라 선으로 이으면 머지처럼 보이기 때문
-  핫픽스 태그만 분기한 커밋에서 갈라져 나온 주황 줄에 붙임. 실제 hotfix 브랜치이므로 갈라지는 선은 그림. main 으로 합치는 선은 그리지 않음
+  핫픽스 태그만 분기한 커밋에서 갈라져 나온 주황 줄에 붙임. 실제 hotfix 브랜치이므로 갈라지는 선과 main 에 머지한 날 합치는 선을 그림
+  아직 머지하지 않은 브랜치는 줄 끝을 점선으로 둠
   지금 태그가 7일보다 오래된 환경은 줄 왼쪽 끝의 흐린 "이전" 점에 붙임
 
   높이는 status.sh 의 board_height 와 같은 식이어야 함(스크린샷 창 크기를 미리 정해야 해서)
@@ -33,7 +34,7 @@ window.BOARD = window.BOARD || {
       {e:'stg',d:6,n:1},{e:'prd',d:6,n:1},{e:'prd',d:0,n:2,st:'failure'}] },
     { name: 'hd-cloud-print', prev: [], line: [
       {e:'stg',d:5,n:1},{e:'prd',d:5,n:1},{e:'qa',d:4,n:1},{e:'qa',d:0,n:2}],
-      branches: [{ from: 5, label: 'hotfix/HDIT-1234', tags: [{e:'stg',d:2,n:2},{e:'prd',d:1,n:2}] }] },
+      branches: [{ from: 5, merged: 0, label: 'hotfix/HDIT-1234', tags: [{e:'stg',d:2,n:2},{e:'prd',d:1,n:2}] }] },
   ],
 };
 
@@ -41,6 +42,8 @@ const ENV_COLOR = { qa: '#8b7cf0', stg: '#3d7fd6', prd: '#1f9d63' };
 const OTHER_COLOR = ['#6b7280', '#0e7490', '#9333ea'];
 const ST_COLOR = { failure: '#e01e5a', cancelled: '#8a8a8e' };
 const HF = '#f08c00';
+// 머지 표시 글자에 쓰는 main 브랜치 이름. status.sh 가 BOARD_MAIN_BRANCH 를 넘김
+const main = (window.BOARD && window.BOARD.main) || 'main';
 // status.sh 의 board_height 와 맞춤
 const B = window.BOARD;
 // 깃발 줄 수는 환경 수(최소 3). status.sh 의 board_rows 가 넘김
@@ -112,13 +115,23 @@ function draw() {
     s += `<text x="20" y="${ly + 6}" font-size="18" font-weight="700" fill="#1d1c1d">${esc(a.name)}</text>`;
     s += `<line x1="${lineStart}" x2="${W - 20}" y1="${ly}" y2="${ly}" stroke="#c9ccd3" stroke-width="3" stroke-linecap="round"/>`;
 
+    const merges = [];
     a.branches.forEach((b, k) => {
       const hy = ly + 40 + k * BRANCH_H;
       // 7일 안에서 분기한 커밋을 못 찾으면 줄 왼쪽 끝에서 갈라짐
       const fx = b.from == null ? lineStart + 12 : x(b.from);
       const lastX = Math.max(...b.tags.map(t => x(t.d)));
-      s += `<path d="M${fx} ${ly} C ${fx} ${hy}, ${fx} ${hy}, ${fx + 34} ${hy} L ${Math.max(lastX + 40, fx + 60)} ${hy}" fill="none" stroke="${HF}" stroke-width="3" stroke-linecap="round"/>`;
-      s += `<line x1="${Math.max(lastX + 40, fx + 60)}" x2="${Math.max(lastX + 70, fx + 90)}" y1="${hy}" y2="${hy}" stroke="${HF}" stroke-width="3" stroke-dasharray="3 5" stroke-linecap="round"/>`;
+      const fork = `M${fx} ${ly} C ${fx} ${hy}, ${fx} ${hy}, ${fx + 34} ${hy}`;
+      if (b.merged == null) {
+        s += `<path d="${fork} L ${Math.max(lastX + 40, fx + 60)} ${hy}" fill="none" stroke="${HF}" stroke-width="3" stroke-linecap="round"/>`;
+        s += `<line x1="${Math.max(lastX + 40, fx + 60)}" x2="${Math.max(lastX + 70, fx + 90)}" y1="${hy}" y2="${hy}" stroke="${HF}" stroke-width="3" stroke-dasharray="3 5" stroke-linecap="round"/>`;
+      } else {
+        // 마지막 핫픽스 태그와 같은 날 머지했으면 그 점 오른쪽에서 합침
+        const mx = Math.max(x(b.merged), lastX + 50, fx + 80);
+        s += `<path d="${fork} L ${mx - 34} ${hy} C ${mx} ${hy}, ${mx} ${hy}, ${mx} ${ly}" fill="none" stroke="${HF}" stroke-width="3" stroke-linecap="round"/>`;
+        s += `<text x="${mx + 8}" y="${(ly + hy) / 2 + 4}" font-size="12" font-weight="700" fill="${HF}">${esc(main)} 머지</text>`;
+        merges.push(mx);
+      }
       s += `<text x="${fx + 40}" y="${hy - 8}" font-size="12" font-weight="700" fill="${HF}">${esc(b.label)}</text>`;
     });
 
@@ -127,6 +140,9 @@ function draw() {
     }
     for (const [d, ts] of byDay(a.line)) s += flags(x(d), ly, ts, -1);
     for (const d of byDay(a.line).keys()) s += node(x(d), ly, '#5b6170');
+    // 그날 main 태그 점이 없는 머지 자리에만 머지 점을 찍음. 있으면 그 점에 합쳐짐
+    const lineXs = [...byDay(a.line).keys()].map(x);
+    for (const mx of merges) if (!lineXs.some(lx => Math.abs(lx - mx) < 1)) s += `<circle cx="${mx}" cy="${ly}" r="5" fill="${HF}"/>`;
     a.branches.forEach((b, k) => {
       const hy = ly + 40 + k * BRANCH_H;
       for (const [d, ts] of byDay(b.tags)) s += flags(x(d), hy, ts, 1, { hotfix: true }) + node(x(d), hy, HF);
